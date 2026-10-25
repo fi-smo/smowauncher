@@ -191,6 +191,9 @@ struct App {
     update_timer: Timer,
     /// The settings window while it's open (destroyed on close).
     settings: Option<settings_ui::Settings>,
+    exit: Exit,
+    /// Bumped on every reveal, so a stall check only judges the reveal that scheduled it.
+    reveals: u64,
 
     visible: bool,
     prev_foreground: HWND,
@@ -221,6 +224,22 @@ fn later(f: impl FnOnce(&mut App) + 'static) {
         with_app(f);
     });
 }
+
+/// What main() does once the event loop has stopped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Exit {
+    Quit,
+    /// Start a fresh copy (tray → Restart, or the renderer stopped drawing).
+    Restart,
+    /// `update::apply` swapped in a new version: hand over to it.
+    Update,
+}
+
+/// Frames drawn so far (OpenGL renderer only; see `watch_rendering`).
+static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FRAMES_COUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How long a shown launcher may go without drawing a frame before we act.
+const FRAME_STALL: Duration = Duration::from_millis(1500);
 
 /// `--preview`: render the launcher for a query and save a screenshot (developer aid).
 pub struct Preview {
@@ -295,14 +314,14 @@ fn run_preview_step(a: &mut App) {
 
 pub fn run_preview(cfg: Config, preview: Preview) -> Result<(), slint::PlatformError> {
     PREVIEW.with(|p| *p.borrow_mut() = Some(preview));
-    run(cfg)
+    run(cfg).map(drop)
 }
 
 fn is_preview() -> bool {
     PREVIEW.with(|p| p.borrow().is_some())
 }
 
-pub fn run(cfg: Config) -> Result<(), slint::PlatformError> {
+pub fn run(cfg: Config) -> Result<Exit, slint::PlatformError> {
     let software = cfg.software_renderer();
     slint::BackendSelector::new()
         .backend_name("winit".into())
@@ -438,6 +457,8 @@ pub fn run(cfg: Config) -> Result<(), slint::PlatformError> {
         pending_update: None,
         update_timer: Timer::default(),
         settings: None,
+        exit: Exit::Quit,
+        reveals: 0,
         visible: false,
         prev_foreground: HWND::default(),
         shown_at: Instant::now(),
@@ -474,13 +495,14 @@ pub fn run(cfg: Config) -> Result<(), slint::PlatformError> {
 
     slint::run_event_loop_until_quit()?;
     input::shutdown();
-    with_app(|a| {
+    let exit = with_app(|a| {
         a.usage.save();
         if a.cfg.clipboard.enabled {
             a.clip.save();
         }
+        a.exit
     });
-    Ok(())
+    Ok(exit.unwrap_or(Exit::Quit))
 }
 
 /// The native window only exists once the event loop is running.
@@ -495,6 +517,7 @@ fn wait_for_window(attempt: u32) {
             a.ui.global::<Theme>().set_dark(a.dark());
             a.hwnd = Some(hwnd);
             a.update_results("");
+            a.watch_rendering();
             log::info!("window ready ({})", memory::usage_string());
             if config::FIRST_RUN.load(Ordering::Relaxed) && !is_preview() {
                 a.open_settings_page(settings_ui::PAGE_WELCOME);
@@ -502,8 +525,14 @@ fn wait_for_window(attempt: u32) {
             true
         })
         .unwrap_or(false);
-        if !ready && attempt < 200 {
+        if ready {
+            // Up and running: an update that started us has worked, and its old exe can go.
+            update::signal_ready();
+            Timer::single_shot(Duration::from_secs(10), update::cleanup);
+        } else if attempt < 200 {
             wait_for_window(attempt + 1);
+        } else {
+            log::error!("window: the native window never appeared; the launcher can't be shown");
         }
     });
 }
@@ -561,6 +590,15 @@ fn handle(ev: UiEvent) {
         UiEvent::Quit => {
             log::info!("quit");
             let _ = slint::quit_event_loop();
+        }
+        UiEvent::Restart => {
+            log::info!("restart");
+            with_app(|a| a.exit = Exit::Restart);
+            let _ = slint::quit_event_loop();
+        }
+        UiEvent::LocalUpdateStaged => {
+            log::info!("update: a local build was staged");
+            with_app(|a| a.on_update_staged(update::LOCAL_BUILD.into()));
         }
     }
 }
@@ -733,7 +771,7 @@ impl App {
         std::thread::Builder::new()
             .name("update".into())
             .spawn(move || {
-                let result = update::check_and_stage();
+                let result = update::check_and_stage(manual);
                 match &result {
                     Ok(update::Outcome::UpToDate(v)) if manual => crate::message_box(&format!("Smowauncher {v} is up to date.")),
                     Ok(update::Outcome::Staged(v)) if manual => crate::message_box(&format!(
@@ -753,15 +791,60 @@ impl App {
     fn on_update_staged(&mut self, version: String) {
         self.ui.set_status(format!("Update {version} ready · installs when closed").into());
         self.pending_update = Some(version);
-        if !self.visible {
+        self.apply_update_if_idle();
+    }
+
+    /// Installs a waiting update unless the launcher or the settings window is in use.
+    fn apply_update_if_idle(&mut self) {
+        if self.pending_update.is_some() && !self.visible && self.settings.is_none() {
             self.apply_update();
         }
     }
 
-    /// Swaps in the new version and exits; the new process takes over (same privileges).
+    /// OpenGL only: counts drawn frames, so `check_frames` can tell when the renderer stopped
+    /// drawing (the window then sits on screen frozen while everything else still works).
+    fn watch_rendering(&mut self) {
+        if self.cfg.software_renderer() {
+            return;
+        }
+        let counted = self.ui.window().set_rendering_notifier(|state, _| {
+            if matches!(state, slint::RenderingState::AfterRendering) {
+                FRAMES.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        FRAMES_COUNTED.store(counted.is_ok(), Ordering::Relaxed);
+    }
+
+    /// After a reveal: a frame must follow. First stall → ask again; second → restart.
+    fn check_frames(&mut self, reveal: u64, before: u64, retried: bool) {
+        if !self.visible || self.reveals != reveal || FRAMES.load(Ordering::Relaxed) != before {
+            return;
+        }
+        if !retried {
+            log::warn!("renderer: no frame drawn {} ms after showing; asking again", FRAME_STALL.as_millis());
+            self.ui.window().request_redraw();
+            Timer::single_shot(FRAME_STALL, move || {
+                with_app(|a| a.check_frames(reveal, before, true));
+            });
+            return;
+        }
+        // Restarting on OpenGL could stall again on every show: fall back to the default renderer.
+        let mut cfg = self.cfg.clone();
+        cfg.appearance.renderer = "software".into();
+        match config::save(&cfg) {
+            Ok(()) => log::error!("renderer: OpenGL drew no frame; switched to the software renderer and restarting"),
+            Err(e) => log::error!("renderer: OpenGL drew no frame; restarting (could not switch renderer: {e})"),
+        }
+        self.exit = Exit::Restart;
+        let _ = slint::quit_event_loop();
+    }
+
+    /// Swaps in the new version and exits; main() hands over to it (same privileges).
     fn apply_update(&mut self) {
-        match update::apply() {
+        let version = self.pending_update.clone().unwrap_or_default();
+        match update::apply(&version) {
             Ok(()) => {
+                self.exit = Exit::Update;
                 let _ = slint::quit_event_loop();
             }
             Err(e) => {
@@ -813,6 +896,14 @@ impl App {
         self.visible = true;
         input::LAUNCHER_VISIBLE.store(true, Ordering::Relaxed);
         self.shown_at = Instant::now();
+        self.reveals += 1;
+        if FRAMES_COUNTED.load(Ordering::Relaxed) {
+            let (reveal, before) = (self.reveals, FRAMES.load(Ordering::Relaxed));
+            self.ui.window().request_redraw();
+            Timer::single_shot(FRAME_STALL, move || {
+                with_app(|a| a.check_frames(reveal, before, false));
+            });
+        }
     }
 
     fn hide(&mut self, restore_focus: bool) {
@@ -857,7 +948,7 @@ impl App {
         self.emoji_icons.clear();
         self.clip_thumbs.clear();
         self.windows.clear();
-        if self.pending_update.is_some() {
+        if self.pending_update.is_some() && self.settings.is_none() {
             self.apply_update();
             return;
         }

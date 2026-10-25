@@ -4,7 +4,10 @@
 
 use super::wide;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevation, TokenElevationType,
+    TokenElevationTypeLimited,
+};
 use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
     CoInitializeEx, IDispatch, IServiceProvider,
@@ -60,25 +63,27 @@ impl Drop for Var {
     }
 }
 
-pub fn is_elevated() -> bool {
+/// Reads one fixed-size piece of information about this process's token.
+fn token_info<T: Default>(class: windows::Win32::Security::TOKEN_INFORMATION_CLASS) -> Option<T> {
     unsafe {
         let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return false;
-        }
-        let mut elevation = TOKEN_ELEVATION::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let mut value = T::default();
         let mut len = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            Some(&mut elevation as *mut _ as *mut _),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut len,
-        )
-        .is_ok();
+        let ok = GetTokenInformation(token, class, Some(&mut value as *mut T as *mut _), size_of::<T>() as u32, &mut len).is_ok();
         let _ = CloseHandle(token);
-        ok && elevation.TokenIsElevated != 0
+        ok.then_some(value)
     }
+}
+
+pub fn is_elevated() -> bool {
+    token_info::<TOKEN_ELEVATION>(TokenElevation).is_some_and(|e| e.TokenIsElevated != 0)
+}
+
+/// An administrator running with UAC's filtered token: elevation is available (the logon
+/// task gets it without a prompt). False for standard users and for already-elevated processes.
+pub fn can_elevate() -> bool {
+    token_info::<TOKEN_ELEVATION_TYPE>(TokenElevationType).is_some_and(|t| t == TokenElevationTypeLimited)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

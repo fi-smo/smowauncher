@@ -153,8 +153,9 @@ pub fn update() -> Result<(), String> {
         return Err("Smowauncher isn't installed yet — run it with --install first.".into());
     }
     stop_running_instance();
-    copy_self()?;
-    schtasks(&["/Run", "/TN", TASK_NAME])
+    let exe = copy_self()?;
+    register(&exe);
+    run_task()
 }
 
 /// Does the actual work; must run elevated.
@@ -175,6 +176,12 @@ pub fn install_elevated() -> Result<(), String> {
     let result = schtasks(&["/Create", "/TN", TASK_NAME, "/XML", &path.to_string_lossy(), "/F"]);
     let _ = std::fs::remove_file(&path);
     result?;
+    register(&exe);
+    run_task()
+}
+
+/// Starts the logon task now (elevated, without a UAC prompt).
+pub fn run_task() -> Result<(), String> {
     schtasks(&["/Run", "/TN", TASK_NAME])
 }
 
@@ -183,19 +190,149 @@ pub fn is_installed() -> bool {
     schtasks(&["/Query", "/TN", TASK_NAME]).is_ok()
 }
 
-/// `--uninstall`: removes the task.
+/// The installed copy was started without admin rights (Start menu, Explorer, another app)
+/// by an administrator: it should let the logon task start it elevated instead, or the Win
+/// key wouldn't work over admin windows. Standard users can't elevate, so they run as is.
+pub fn should_hand_off() -> bool {
+    !shell::is_elevated() && shell::can_elevate() && crate::update::is_installed_copy() && is_installed()
+}
+
+/// `--uninstall`: stops Smowauncher and removes the task, the Start menu shortcut, the
+/// "Installed apps" entry and the program folder. Settings and history are kept.
 pub fn uninstall() -> Result<String, String> {
-    if shell::is_elevated() {
-        uninstall_elevated()?;
-    } else {
-        match shell::run_self_elevated("--uninstall-elevated")? {
-            0 => {}
-            code => return Err(format!("Elevated uninstaller exited with code {code}.")),
+    stop_running_instance();
+    if is_installed() {
+        if shell::is_elevated() {
+            uninstall_elevated()?;
+        } else {
+            match shell::run_self_elevated("--uninstall-elevated")? {
+                0 => {}
+                code => return Err(format!("Elevated uninstaller exited with code {code}.")),
+            }
         }
     }
-    Ok("Smowauncher will no longer start automatically.".into())
+    unregister();
+    remove_install_dir_after_exit();
+    Ok(format!(
+        "Smowauncher has been uninstalled.\n\nYour settings and history are still in {}; delete that folder to remove them too.",
+        crate::paths::config_dir().display()
+    ))
 }
 
 pub fn uninstall_elevated() -> Result<(), String> {
     schtasks(&["/Delete", "/TN", TASK_NAME, "/F"])
+}
+
+/// Deletes the program folder once this process has exited (it may be running from there).
+fn remove_install_dir_after_exit() {
+    let dir = install_dir();
+    if !dir.exists() {
+        return;
+    }
+    let script = format!(
+        "Wait-Process -Id {} -ErrorAction SilentlyContinue; Remove-Item -LiteralPath '{}' -Recurse -Force",
+        std::process::id(),
+        dir.display().to_string().replace('\'', "''")
+    );
+    let spawned = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    if let Err(e) = spawned {
+        log::warn!("uninstall: could not schedule removal of {}: {e}", dir.display());
+    }
+}
+
+// ---------------------------------------------------------------- Start menu and "Installed apps"
+
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Smowauncher";
+
+fn shortcut_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(|a| std::path::PathBuf::from(a).join(r"Microsoft\Windows\Start Menu\Programs\Smowauncher.lnk"))
+}
+
+/// Adds (or refreshes) the Start menu shortcut and the entry in Settings → Apps → Installed
+/// apps. Run on install and by each updated version, so existing installs get them too.
+pub fn register(exe: &std::path::Path) {
+    if let Err(e) = create_shortcut(exe) {
+        log::warn!("install: Start menu shortcut: {e}");
+    }
+    if let Err(e) = write_uninstall_entry(exe) {
+        log::warn!("install: uninstall entry: {e}");
+    }
+}
+
+fn unregister() {
+    if let Some(p) = shortcut_path() {
+        let _ = std::fs::remove_file(p);
+    }
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW};
+    let key = super::wide(UNINSTALL_KEY);
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, super::pcwstr(&key));
+    }
+}
+
+fn create_shortcut(exe: &std::path::Path) -> Result<(), String> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{HSTRING, Interface};
+    let path = shortcut_path().ok_or("APPDATA is not set")?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    }
+    let exe_h = HSTRING::from(exe.as_os_str());
+    let dir_h = HSTRING::from(exe.parent().unwrap_or(exe).as_os_str());
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(|e| e.message())?;
+        link.SetPath(&exe_h).map_err(|e| e.message())?;
+        link.SetWorkingDirectory(&dir_h).map_err(|e| e.message())?;
+        link.SetIconLocation(&exe_h, 0).map_err(|e| e.message())?;
+        link.SetDescription(&HSTRING::from("Keyboard launcher")).map_err(|e| e.message())?;
+        let file: IPersistFile = link.cast().map_err(|e| e.message())?;
+        file.Save(&HSTRING::from(path.as_os_str()), true).map_err(|e| e.message())
+    }
+}
+
+fn write_uninstall_entry(exe: &std::path::Path) -> Result<(), String> {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW,
+        RegSetValueExW,
+    };
+    let exe_s = exe.to_string_lossy();
+    let size_kb = std::fs::metadata(exe).map(|m| (m.len() / 1024) as u32).unwrap_or(0);
+    let strings = [
+        ("DisplayName", "Smowauncher".to_owned()),
+        ("DisplayVersion", crate::update::current_version().to_owned()),
+        ("DisplayIcon", exe_s.to_string()),
+        ("InstallLocation", install_dir().to_string_lossy().into_owned()),
+        ("UninstallString", format!("\"{exe_s}\" --uninstall")),
+        ("URLInfoAbout", format!("https://github.com/{}", crate::update::REPO)),
+    ];
+    let dwords = [("NoModify", 1u32), ("NoRepair", 1), ("EstimatedSize", size_kb)];
+    let subkey = super::wide(UNINSTALL_KEY);
+    unsafe {
+        let mut key = HKEY::default();
+        RegCreateKeyExW(HKEY_CURRENT_USER, super::pcwstr(&subkey), None, None, REG_OPTION_NON_VOLATILE, KEY_WRITE, None, &mut key, None)
+            .ok()
+            .map_err(|e| e.message())?;
+        let mut result = Ok(());
+        for (name, value) in &strings {
+            let name = super::wide(name);
+            let data: Vec<u8> = super::wide(value).iter().flat_map(|u| u.to_le_bytes()).collect();
+            if let Err(e) = RegSetValueExW(key, super::pcwstr(&name), None, REG_SZ, Some(&data)).ok() {
+                result = Err(e.message());
+            }
+        }
+        for (name, value) in dwords {
+            let name = super::wide(name);
+            if let Err(e) = RegSetValueExW(key, super::pcwstr(&name), None, REG_DWORD, Some(&value.to_le_bytes())).ok() {
+                result = Err(e.message());
+            }
+        }
+        let _ = RegCloseKey(key);
+        result
+    }
 }

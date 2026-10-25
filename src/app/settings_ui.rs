@@ -246,6 +246,8 @@ impl App {
             later(|a| {
                 // Destroy the window: settings cost no memory while closed.
                 a.settings = None;
+                // An update downloaded while settings were open waited for this.
+                a.apply_update_if_idle();
             });
             slint::CloseRequestResponse::HideWindow
         });
@@ -660,12 +662,12 @@ impl App {
                     s.ui.set_update_status("Checking…".into());
                 }
                 std::thread::spawn(|| {
-                    let result = update::check_and_stage();
+                    let result = update::check_and_stage(true);
                     on_ui(move |a| {
                         let text = match &result {
                             Ok(update::Outcome::UpToDate(v)) => format!("You're up to date ({v})."),
                             Ok(update::Outcome::Staged(v)) => {
-                                format!("Version {v} downloaded. It installs when you close the launcher.")
+                                format!("Version {v} downloaded. It installs when you close Settings.")
                             }
                             Err(e) => format!("Couldn't check for updates: {e}"),
                         };

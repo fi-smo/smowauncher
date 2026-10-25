@@ -22,7 +22,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, QUNS_PRESENTATION_MODE,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, QUNS_PRESENTATION_MODE,
     QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -62,6 +62,7 @@ static MSG_SHOW: AtomicU32 = AtomicU32::new(0);
 static MSG_QUIT: AtomicU32 = AtomicU32::new(0);
 static MSG_SETTINGS: AtomicU32 = AtomicU32::new(0);
 static MSG_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static MSG_UPDATE_STAGED: AtomicU32 = AtomicU32::new(0);
 static SINK: OnceLock<Box<dyn Fn(UiEvent) + Send + Sync>> = OnceLock::new();
 
 /// Recent keyboard-hook events (diagnostics), read by `trace_dump` on the UI thread. The hook
@@ -142,6 +143,12 @@ const WM_APPLY_HOTKEY: u32 = WM_APP + 2;
 const WM_EXPAND: u32 = WM_APP + 3;
 const HOTKEY_IDS: [i32; 2] = [1, 2];
 const TRAY_ID: u32 = 1;
+/// Retries adding the tray icon (Explorer may be busy or not up yet at sign-in).
+const TRAY_RETRY_TIMER: usize = 4;
+const TRAY_RETRY_MS: u32 = 2000;
+const TRAY_RETRIES: u32 = 30;
+static TRAY_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+static THREAD: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
 
 fn emit(ev: UiEvent) {
     if let Some(sink) = SINK.get() {
@@ -166,16 +173,22 @@ pub fn quit_message() -> u32 {
     registered_message("Smowauncher.Quit")
 }
 
+/// `--stage-update`: a local build is waiting in the staged-update slot.
+pub fn update_staged_message() -> u32 {
+    registered_message("Smowauncher.UpdateStaged")
+}
+
 /// Starts the input thread. `sink` is invoked on that thread; it must hand work to the UI thread.
 pub fn spawn(sink: impl Fn(UiEvent) + Send + Sync + 'static, hotkey: &str, clipboard_hotkey: &str) {
     let _ = SINK.set(Box::new(sink));
     store_hotkey(0, hotkey);
     store_hotkey(1, clipboard_hotkey);
-    std::thread::Builder::new()
+    let handle = std::thread::Builder::new()
         .name("input".into())
         .stack_size(256 * 1024)
         .spawn(thread_main)
         .expect("spawn input thread");
+    *THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
 }
 
 fn store_hotkey(slot: usize, hotkey: &str) {
@@ -198,9 +211,15 @@ pub fn set_hotkeys(hotkey: &str, clipboard_hotkey: &str) {
     post(WM_APPLY_HOTKEY);
 }
 
-/// Removes the tray icon and stops the thread.
+/// Removes the tray icon and stops the thread, waiting (up to 2 s) until the keyboard hook and
+/// the message window are gone, so a successor started right after can install its own.
 pub fn shutdown() {
     post(WM_CLOSE);
+    let Some(handle) = THREAD.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !handle.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 fn post(msg: u32) {
@@ -255,12 +274,13 @@ fn thread_main() {
         MSG_QUIT.store(quit_message(), Ordering::Relaxed);
         MSG_SETTINGS.store(settings_message(), Ordering::Relaxed);
         MSG_TASKBAR_CREATED.store(registered_message("TaskbarCreated"), Ordering::Relaxed);
+        MSG_UPDATE_STAGED.store(update_staged_message(), Ordering::Relaxed);
         // We usually run elevated; let non-elevated processes (second instance, Explorer) reach us.
-        for msg in [&MSG_SHOW, &MSG_QUIT, &MSG_SETTINGS, &MSG_TASKBAR_CREATED] {
+        for msg in [&MSG_SHOW, &MSG_QUIT, &MSG_SETTINGS, &MSG_TASKBAR_CREATED, &MSG_UPDATE_STAGED] {
             let _ = ChangeWindowMessageFilterEx(hwnd, msg.load(Ordering::Relaxed), MSGFLT_ALLOW, None);
         }
 
-        tray_add(hwnd);
+        ensure_tray(hwnd);
 
         watch_fullscreen();
         install_hook();
@@ -723,6 +743,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 install_hook();
                 LRESULT(0)
             }
+            WM_TIMER if wparam.0 == TRAY_RETRY_TIMER => {
+                let attempt = TRAY_ATTEMPTS.fetch_add(1, Ordering::Relaxed) + 1;
+                if tray_add(hwnd) {
+                    log::info!("tray: icon added after {attempt} retries");
+                    let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER);
+                } else if attempt >= TRAY_RETRIES {
+                    log::error!("tray: giving up on the tray icon; open Settings by typing \"settings\" in the launcher");
+                    let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER);
+                }
+                LRESULT(0)
+            }
+            // Logged so a session that ends here isn't mistaken for a crash.
+            WM_QUERYENDSESSION => LRESULT(1),
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    let why = if lparam.0 as u32 & ENDSESSION_LOGOFF != 0 { "signing out" } else { "shutting down" };
+                    log::info!("Windows is {why}");
+                    log::logger().flush();
+                }
+                LRESULT(0)
+            }
             // Unlock / resume from sleep: the hook may have been dropped, and key-ups may
             // have gone to the secure desktop.
             WM_WTSSESSION_CHANGE if wparam.0 as u32 == WTS_SESSION_UNLOCK => {
@@ -776,9 +817,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 emit(UiEvent::Quit);
                 LRESULT(0)
             }
+            m if m != 0 && m == MSG_UPDATE_STAGED.load(Ordering::Relaxed) => {
+                emit(UiEvent::LocalUpdateStaged);
+                LRESULT(0)
+            }
             m if m != 0 && m == MSG_TASKBAR_CREATED.load(Ordering::Relaxed) => {
                 // Explorer restarted: the tray icon is gone, add it again.
-                tray_add(hwnd);
+                ensure_tray(hwnd);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -795,7 +840,20 @@ fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-unsafe fn tray_add(hwnd: HWND) {
+/// Adds the tray icon, retrying in the background if Explorer doesn't take it yet.
+unsafe fn ensure_tray(hwnd: HWND) {
+    unsafe {
+        if !tray_add(hwnd) {
+            log::warn!("tray: NIM_ADD failed; retrying every {} s", TRAY_RETRY_MS / 1000);
+            TRAY_ATTEMPTS.store(0, Ordering::Relaxed);
+            SetTimer(Some(hwnd), TRAY_RETRY_TIMER, TRAY_RETRY_MS, None);
+        }
+    }
+}
+
+/// True once the icon is in the tray. NIM_ADD can time out yet still add the icon, so an
+/// icon that NIM_MODIFY can update counts as added.
+unsafe fn tray_add(hwnd: HWND) -> bool {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let icon = LoadImageW(
@@ -814,9 +872,7 @@ unsafe fn tray_add(hwnd: HWND) {
         nid.hIcon = icon;
         let tip: Vec<u16> = "Smowauncher".encode_utf16().collect();
         nid.szTip[..tip.len()].copy_from_slice(&tip);
-        if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
-            log::warn!("tray: NIM_ADD failed");
-        }
+        Shell_NotifyIconW(NIM_ADD, &nid).as_bool() || Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool()
     }
 }
 
@@ -835,6 +891,7 @@ unsafe fn tray_menu(hwnd: HWND) {
     const ID_QUIT: usize = 5;
     const ID_AUTOSTART: usize = 6;
     const ID_UPDATES: usize = 7;
+    const ID_RESTART: usize = 8;
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let add = |id: usize, text: &str, flags: MENU_ITEM_FLAGS| {
@@ -850,7 +907,8 @@ unsafe fn tray_menu(hwnd: HWND) {
         add(ID_AUTOSTART, "Start at sign-in (as admin)…", MF_ENABLED);
         add(ID_UPDATES, "Check for updates", MF_ENABLED);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        add(ID_QUIT, "Quit", MF_ENABLED);
+        add(ID_RESTART, "Restart", MF_ENABLED);
+        add(ID_QUIT, "Quit…", MF_ENABLED);
         let _ = SetMenuDefaultItem(menu, ID_OPEN as u32, 0);
 
         let mut pt = POINT::default();
@@ -880,9 +938,17 @@ unsafe fn tray_menu(hwnd: HWND) {
             ID_REINDEX => emit(UiEvent::Reindex),
             ID_AUTOSTART => emit(UiEvent::InstallAutostart),
             ID_UPDATES => emit(UiEvent::CheckUpdates),
+            ID_RESTART => emit(UiEvent::Restart),
             ID_QUIT => {
-                tray_remove(hwnd);
-                emit(UiEvent::Quit);
+                // The menu opens upwards from the taskbar, so Quit sits right under the cursor
+                // and is easy to hit by accident. Ask off this thread: it runs the keyboard hook.
+                let _ = std::thread::Builder::new().name("confirm-quit".into()).spawn(|| {
+                    if crate::confirm(
+                        "Quit Smowauncher?\n\nThe Windows key opens Start again until you start Smowauncher from the Start menu or sign in again.\n\nIf it isn't responding, use Restart instead.",
+                    ) {
+                        emit(UiEvent::Quit);
+                    }
+                });
             }
             _ => {}
         }

@@ -19,7 +19,7 @@ Built in Rust with [Slint](https://slint.dev/) (software renderer) and the Win32
 
 ## Install
 
-Download `smowauncher.exe` from the [latest release](https://github.com/fi-smo/smowauncher/releases/latest) and run:
+Download `smowauncher.exe` from the [latest release](https://github.com/fi-smo/smowauncher/releases/latest) and double-click it: the welcome page has a **Start at sign-in** button that installs it. Or run:
 
 ```
 smowauncher.exe --install
@@ -27,13 +27,19 @@ smowauncher.exe --install
 
 or build it yourself with `cargo build --release`.
 
-`--install` copies the exe to `%LOCALAPPDATA%\Programs\Smowauncher` and registers a logon task with highest privileges, so the Windows key works over admin windows too. Apps you launch still start unelevated, through Explorer. `--update` refreshes the installed copy without a UAC prompt. `--uninstall` removes the task.
+Installing copies the exe to `%LOCALAPPDATA%\Programs\Smowauncher`, registers a logon task with highest privileges (so the Windows key works over admin windows too), and adds a Start menu shortcut and an entry in Settings → Apps → Installed apps. Apps you launch still start unelevated, through Explorer. Starting the installed copy any other way (the Start menu, Explorer, another launcher) hands over to the logon task, so it always runs with admin rights.
+
+`--update` refreshes the installed copy from a newer exe without a UAC prompt. `--uninstall` (also what "Uninstall" in Settings → Apps runs) stops Smowauncher and removes the task, the shortcut and the program folder; your settings in `%APPDATA%\Smowauncher` stay.
+
+If Smowauncher stops responding, use **Restart** in its tray menu. It also restarts itself after a crash (unless it crashes within 30 seconds of starting). The log is `%LOCALAPPDATA%\Smowauncher\smowauncher.log`; the previous one is kept as `smowauncher.old.log`.
 
 Open **Settings** from the tray icon, by typing "settings" in the launcher, or with Ctrl+, while it's open. Everything is stored in `%APPDATA%\Smowauncher\config.toml` (edits there reload on save, and the settings window keeps your comments).
 
 ## Updates and releases
 
-The installed copy checks GitHub Releases a minute after startup and every 12 hours, plus on demand from the tray ("Check for updates"). When it finds a newer version, it downloads it, verifies it against the published SHA-256, and swaps it in the next time the launcher is hidden. The new version starts with the same privileges. Turn this off with `[updates] enabled = false`.
+The installed copy checks GitHub Releases a minute after startup and every 12 hours, plus on demand from the tray ("Check for updates"). When it finds a newer version, it downloads it, verifies it against the published SHA-256, and swaps it in the next time the launcher and Settings are closed. The new version starts with the same privileges; if it exits or its window doesn't come up within 30 seconds, the previous version is put back and started again, and automatic checks skip that release. Turn this off with `[updates] enabled = false`.
+
+To try the update path with a local build before releasing it, run `smowauncher.exe --stage-update path\to\new\smowauncher.exe` while the installed copy runs.
 
 To publish a release, bump `version` in `Cargo.toml`, commit, and push a matching tag:
 

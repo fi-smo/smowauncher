@@ -45,5 +45,9 @@ pub enum UiEvent {
     /// Tray: check GitHub for a new version now.
     CheckUpdates,
     Reindex,
+    /// Tray: start a fresh copy and exit (e.g. when the window stopped drawing).
+    Restart,
+    /// `--stage-update <exe>`: install a local build like a downloaded update.
+    LocalUpdateStaged,
     Quit,
 }

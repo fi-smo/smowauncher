@@ -188,6 +188,8 @@ struct App {
     armed: Option<(String, Instant)>,
     /// A downloaded, verified update waiting for the launcher to be idle.
     pending_update: Option<String>,
+    /// A pre-0.10 install brought up to date: restart when idle, which moves it to Program Files.
+    move_install: bool,
     update_timer: Timer,
     /// The settings window while it's open (destroyed on close).
     settings: Option<settings_ui::Settings>,
@@ -455,6 +457,7 @@ pub fn run(cfg: Config) -> Result<Exit, slint::PlatformError> {
         refresh_timer: Timer::default(),
         armed: None,
         pending_update: None,
+        move_install: false,
         update_timer: Timer::default(),
         settings: None,
         exit: Exit::Quit,
@@ -528,7 +531,16 @@ fn wait_for_window(attempt: u32) {
         if ready {
             // Up and running: an update that started us has worked, and its old exe can go.
             update::signal_ready();
-            Timer::single_shot(Duration::from_secs(10), update::cleanup);
+            Timer::single_shot(Duration::from_secs(10), || {
+                update::cleanup();
+                if autostart::is_legacy_copy() && shell::is_elevated() {
+                    log::info!("install: will restart to move to Program Files once idle");
+                    with_app(|a| {
+                        a.move_install = true;
+                        a.apply_update_if_idle();
+                    });
+                }
+            });
         } else if attempt < 200 {
             wait_for_window(attempt + 1);
         } else {
@@ -802,8 +814,14 @@ impl App {
 
     /// Installs a waiting update unless the launcher or the settings window is in use.
     fn apply_update_if_idle(&mut self) {
-        if self.pending_update.is_some() && !self.visible && self.settings.is_none() {
+        if self.visible || self.settings.is_some() {
+            return;
+        }
+        if self.pending_update.is_some() {
             self.apply_update();
+        } else if self.move_install {
+            self.exit = Exit::Restart;
+            let _ = slint::quit_event_loop();
         }
     }
 
@@ -935,6 +953,10 @@ impl App {
         if restore_focus {
             window::restore_foreground(self.prev_foreground);
         }
+        if self.pending_update.is_some() || self.move_install {
+            self.apply_update_if_idle();
+            return;
+        }
         if self.cfg.appearance.trim_memory_on_hide {
             self.trim_timer.start(TimerMode::SingleShot, TRIM_AFTER, || {
                 with_app(|a| a.trim());
@@ -954,8 +976,8 @@ impl App {
         self.emoji_icons.clear();
         self.clip_thumbs.clear();
         self.windows.clear();
-        if self.pending_update.is_some() && self.settings.is_none() {
-            self.apply_update();
+        if (self.pending_update.is_some() || self.move_install) && self.settings.is_none() {
+            self.apply_update_if_idle();
             return;
         }
         // The Windows Search helper only lives while the launcher is in use.

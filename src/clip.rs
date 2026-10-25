@@ -51,6 +51,12 @@ pub fn image_path(img: &ClipImage) -> std::path::PathBuf {
     images_dir().join(&img.file)
 }
 
+/// A name `image_file_name` makes. Entries naming anything else (an edited history file)
+/// are dropped on load, so `image_path` never leads outside `images_dir()`.
+fn is_image_name(name: &str) -> bool {
+    crate::paths::is_hashed_name(name, ".png")
+}
+
 /// Content-based file name, so copying the same image twice keeps one file.
 pub fn image_file_name(png: &[u8]) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -62,14 +68,18 @@ pub fn image_file_name(png: &[u8]) -> String {
 }
 
 fn forget(e: &Entry) {
-    if let Some(img) = &e.image {
+    if let Some(img) = &e.image
+        && is_image_name(&img.file)
+        && !crate::paths::is_link(&images_dir())
+    {
         let _ = std::fs::remove_file(image_path(img));
     }
 }
 
 impl History {
     pub fn load() -> Self {
-        let h: Self = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut h: Self = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        h.entries.retain(|e| e.image.as_ref().is_none_or(|i| is_image_name(&i.file)));
         h.remove_orphan_images();
         h
     }
@@ -85,11 +95,10 @@ impl History {
 
     /// Image files no entry refers to (left by a crash or an older history file).
     fn remove_orphan_images(&self) {
-        let Ok(dir) = std::fs::read_dir(images_dir()) else { return };
-        for f in dir.flatten() {
-            let name = f.file_name().to_string_lossy().into_owned();
+        for f in crate::paths::own_files(&images_dir(), is_image_name) {
+            let name = f.file_name().unwrap_or_default().to_string_lossy();
             if !self.entries.iter().any(|e| e.image.as_ref().is_some_and(|i| i.file == name)) {
-                let _ = std::fs::remove_file(f.path());
+                let _ = std::fs::remove_file(&f);
             }
         }
     }

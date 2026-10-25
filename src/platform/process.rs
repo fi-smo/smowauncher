@@ -17,8 +17,10 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetExitCodeProcess, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -82,29 +84,58 @@ pub fn run(program: &str, args: &[String], cwd: &std::path::Path, env: &[(String
         let _ = SetHandleInformation(out_r, HANDLE_FLAG_INHERIT.0, windows::Win32::Foundation::HANDLE_FLAGS(0));
         let _ = SetHandleInformation(err_r, HANDLE_FLAG_INHERIT.0, windows::Win32::Foundation::HANDLE_FLAGS(0));
 
-        let si = STARTUPINFOW {
-            cb: size_of::<STARTUPINFOW>() as u32,
-            dwFlags: STARTF_USESTDHANDLES,
-            hStdOutput: out_w,
-            hStdError: err_w,
-            ..Default::default()
+        // Exactly these two handles are inherited: without the list, the child would get every
+        // inheritable handle this (elevated) process has open at that moment.
+        let inherit = [out_w, err_w];
+        let mut attr_size = 0usize;
+        let _ = InitializeProcThreadAttributeList(None, 1, None, &mut attr_size);
+        let mut attr_buf = vec![0usize; attr_size.div_ceil(size_of::<usize>())];
+        let attrs = LPPROC_THREAD_ATTRIBUTE_LIST(attr_buf.as_mut_ptr() as *mut _);
+        let attrs_ok = InitializeProcThreadAttributeList(Some(attrs), 1, None, &mut attr_size).is_ok();
+        let list_ok = attrs_ok
+            && UpdateProcThreadAttribute(
+                attrs,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                Some(inherit.as_ptr() as *const _),
+                size_of_val(&inherit),
+                None,
+                None,
+            )
+            .is_ok();
+        let si = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW {
+                cb: size_of::<STARTUPINFOEXW>() as u32,
+                dwFlags: STARTF_USESTDHANDLES,
+                hStdOutput: out_w,
+                hStdError: err_w,
+                ..Default::default()
+            },
+            lpAttributeList: attrs,
         };
         let mut pi = PROCESS_INFORMATION::default();
         let mut cmd: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
         let cwd_w: Vec<u16> = cwd.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-        let created = CreateProcessAsUserW(
-            Some(token),
-            PCWSTR::null(),
-            Some(PWSTR(cmd.as_mut_ptr())),
-            None,
-            None,
-            true,
-            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-            Some(block.as_ptr() as *const _),
-            PCWSTR(cwd_w.as_ptr()),
-            &si,
-            &mut pi,
-        );
+        let created = if list_ok {
+            CreateProcessAsUserW(
+                Some(token),
+                PCWSTR::null(),
+                Some(PWSTR(cmd.as_mut_ptr())),
+                None,
+                None,
+                true,
+                CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                Some(block.as_ptr() as *const _),
+                PCWSTR(cwd_w.as_ptr()),
+                &si.StartupInfo,
+                &mut pi,
+            )
+        } else {
+            Err(windows::core::Error::from_thread())
+        };
+        if attrs_ok {
+            DeleteProcThreadAttributeList(attrs);
+        }
         let _ = CloseHandle(token);
         let _ = CloseHandle(out_w);
         let _ = CloseHandle(err_w);
@@ -137,6 +168,18 @@ pub fn run(program: &str, args: &[String], cwd: &std::path::Path, env: &[(String
         let mut code = 0u32;
         let code = (finished && GetExitCodeProcess(pi.hProcess, &mut code).is_ok()).then_some(code);
         let _ = CloseHandle(pi.hProcess);
+        // Something the program started (a server, a GUI app) may still hold its end of the
+        // pipes; reading would then block until that exits. Give the output a moment, then stop.
+        let until = Instant::now() + Duration::from_secs(2);
+        while !(out_t.is_finished() && err_t.is_finished()) {
+            if Instant::now() >= until {
+                for t in [&out_t, &err_t] {
+                    use std::os::windows::io::AsRawHandle;
+                    let _ = windows::Win32::System::IO::CancelSynchronousIo(HANDLE(t.as_raw_handle()));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let stdout = out_t.join().unwrap_or_default();
         let stderr = err_t.join().unwrap_or_default();
         if !finished {
@@ -200,5 +243,21 @@ mod tests {
         assert_eq!(stdout.trim(), "hello", "stderr: {stderr:?}, exit code: {:?}", out.code);
         assert!(String::from_utf8_lossy(&out.stderr).contains("err"));
         assert_eq!(out.code, Some(0));
+    }
+
+    /// A program it started keeps the output pipe open after it exits: don't wait for that.
+    #[test]
+    fn grandchild_does_not_block() {
+        let t = Instant::now();
+        let out = run(
+            "cmd.exe",
+            &["/c".into(), "start /b ping -n 8 127.0.0.1 & echo done".into()],
+            &std::env::temp_dir(),
+            &[],
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("done"));
+        assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
     }
 }

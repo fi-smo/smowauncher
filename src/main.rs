@@ -57,6 +57,12 @@ fn exit_code(r: Result<(), String>) -> i32 {
 }
 
 fn main() {
+    // DLLs only from System32 and our own folder, never the working folder or PATH: we
+    // usually run with admin rights, and those folders aren't always admin-only.
+    unsafe {
+        use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, SetDefaultDllDirectories};
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    }
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("");
 
@@ -77,7 +83,8 @@ fn main() {
         }
         "--uninstall-elevated" => {
             logging::init("setup");
-            std::process::exit(exit_code(autostart::uninstall_elevated()));
+            let parent = args.get(2).and_then(|p| p.parse().ok());
+            std::process::exit(exit_code(autostart::uninstall_elevated(parent)));
         }
         "--icon-debug" => {
             unsafe {
@@ -209,11 +216,17 @@ fn main() {
         }
         "--stage-update" => {
             // Developer aid: have the running installed copy update to a local build, through
-            // the same handover and rollback as a downloaded release.
+            // the same handover and rollback as a downloaded release. Admin only: the install
+            // folder is in Program Files, and the running copy only takes the message from
+            // elevated senders.
             let Some(exe) = args.get(2) else {
                 println!("usage: smowauncher --stage-update <path to smowauncher.exe>");
                 return;
             };
+            if !platform::shell::is_elevated() {
+                println!("run this from an elevated (admin) terminal");
+                return;
+            }
             match update::stage_local(std::path::Path::new(exe)) {
                 Ok(()) if instance::signal(input::update_staged_message()) => {
                     println!("staged; it installs when the launcher is idle (see smowauncher.log)")
@@ -265,6 +278,9 @@ fn main() {
     if cmd.is_empty() && autostart::should_hand_off() && hand_off_to_task() {
         return;
     }
+    if matches!(cmd, "" | "--restart") && autostart::is_legacy_copy() && platform::shell::is_elevated() && move_to_program_files() {
+        return;
+    }
     log::info!(
         "starting Smowauncher {} (elevated: {})",
         env!("CARGO_PKG_VERSION"),
@@ -287,6 +303,9 @@ fn main() {
         _ => {}
     }
     update::remove_stale_download();
+    if update::is_installed_copy() {
+        std::thread::spawn(autostart::remove_legacy_install);
+    }
     install_crash_handlers();
     let cfg = config::load();
     match app::run(cfg) {
@@ -322,6 +341,26 @@ fn hand_off_to_task() -> bool {
     }
     // Someone else may have become the instance meanwhile; then leave it to them.
     !instance::acquire()
+}
+
+/// A pre-0.10 install runs from `%LOCALAPPDATA%`, which any program can write to: move to
+/// Program Files and restart from there. Returns true when the new copy took over.
+fn move_to_program_files() -> bool {
+    let exe = match autostart::migrate() {
+        Ok(exe) => exe,
+        Err(e) => {
+            log::error!("install: could not move to Program Files ({e}); running from the old folder");
+            return false;
+        }
+    };
+    instance::release();
+    match std::process::Command::new(&exe).arg("--restart").arg(std::process::id().to_string()).spawn() {
+        Ok(_) => true,
+        Err(e) => {
+            log::error!("install: could not start {}: {e}", exe.display());
+            !instance::acquire()
+        }
+    }
 }
 
 fn spawn_self(args: &[&str]) -> std::io::Result<()> {

@@ -65,9 +65,13 @@ impl Drop for Var {
 
 /// Reads one fixed-size piece of information about this process's token.
 fn token_info<T: Default>(class: windows::Win32::Security::TOKEN_INFORMATION_CLASS) -> Option<T> {
+    process_token_info(unsafe { GetCurrentProcess() }, class)
+}
+
+fn process_token_info<T: Default>(process: HANDLE, class: windows::Win32::Security::TOKEN_INFORMATION_CLASS) -> Option<T> {
     unsafe {
         let mut token = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
         let mut value = T::default();
         let mut len = 0u32;
         let ok = GetTokenInformation(token, class, Some(&mut value as *mut T as *mut _), size_of::<T>() as u32, &mut len).is_ok();
@@ -78,6 +82,23 @@ fn token_info<T: Default>(class: windows::Win32::Security::TOKEN_INFORMATION_CLA
 
 pub fn is_elevated() -> bool {
     token_info::<TOKEN_ELEVATION>(TokenElevation).is_some_and(|e| e.TokenIsElevated != 0)
+}
+
+/// The app that owns `hwnd` runs elevated. True too when we can't tell (a protected process).
+pub fn is_window_elevated(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return false; // no window: nothing to type into
+    }
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else { return true };
+    let elevated = process_token_info::<TOKEN_ELEVATION>(process, TokenElevation).is_none_or(|e| e.TokenIsElevated != 0);
+    unsafe {
+        let _ = CloseHandle(process);
+    }
+    elevated
 }
 
 /// An administrator running with UAC's filtered token: elevation is available (the logon
@@ -104,13 +125,27 @@ pub fn launch(file: String, args: Option<String>, verb: Verb) {
         }
         let t = std::time::Instant::now();
         if verb == Verb::Open && is_elevated() {
-            match explorer_shell_execute(&file, args.as_deref()) {
-                Ok(()) => {
-                    log::info!("launch (de-elevated) {file} in {:?}", t.elapsed());
-                    return;
+            // Never fall back to starting it ourselves: it would get our admin rights. Explorer
+            // may just be restarting, so give it a few seconds.
+            let mut last = None;
+            for attempt in 0..6 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
                 }
-                Err(e) => log::warn!("launch: explorer route failed ({e}); falling back"),
+                match explorer_shell_execute(&file, args.as_deref()) {
+                    Ok(()) => {
+                        log::info!("launch (de-elevated) {file} in {:?}", t.elapsed());
+                        return;
+                    }
+                    Err(e) => last = Some(e),
+                }
             }
+            let e = last.map(|e| e.message()).unwrap_or_default();
+            log::error!("launch {file} failed: Explorer didn't take it ({e})");
+            crate::message_box(&format!(
+                "Couldn't start {file}.\n\nSmowauncher runs with admin rights and starts apps through Explorer so they don't get them too, but Explorer isn't responding ({e})."
+            ));
+            return;
         }
         match shell_execute(&file, args.as_deref(), verb) {
             Ok(()) => log::info!("launch {file} in {:?}", t.elapsed()),

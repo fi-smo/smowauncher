@@ -276,7 +276,8 @@ fn thread_main() {
         MSG_TASKBAR_CREATED.store(registered_message("TaskbarCreated"), Ordering::Relaxed);
         MSG_UPDATE_STAGED.store(update_staged_message(), Ordering::Relaxed);
         // We usually run elevated; let non-elevated processes (second instance, Explorer) reach us.
-        for msg in [&MSG_SHOW, &MSG_QUIT, &MSG_SETTINGS, &MSG_TASKBAR_CREATED, &MSG_UPDATE_STAGED] {
+        // Not MSG_UPDATE_STAGED: installing a staged exe elevated is only for elevated senders.
+        for msg in [&MSG_SHOW, &MSG_QUIT, &MSG_SETTINGS, &MSG_TASKBAR_CREATED] {
             let _ = ChangeWindowMessageFilterEx(hwnd, msg.load(Ordering::Relaxed), MSGFLT_ALLOW, None);
         }
 
@@ -557,8 +558,24 @@ fn track_typing(kb: &KBDLLHOOKSTRUCT) -> Option<(usize, usize)> {
     let snippets = SNIPPETS.try_lock().ok()?;
     let (i, keyword) = snippets.iter().enumerate().find(|(_, (k, _))| crate::snippets::typed_matches(&typed, k))?;
     typed.clear();
+    // Snippets come from config.toml, which any program can edit: typing them into an admin
+    // window would let one run commands there. (Rare enough to check only on a match.)
+    if super::shell::is_window_elevated(unsafe { GetForegroundWindow() }) {
+        log::info!("snippets: not expanding in a window that runs as administrator");
+        return None;
+    }
     // The key being pressed is swallowed; the rest of the keyword is already in the app.
     Some((i, keyword.0.chars().count().saturating_sub(c.chars().count())))
+}
+
+/// The keyword's last key may have needed Shift or AltGr: wait (briefly) until they're up,
+/// or our Backspace/Enter/Tab presses would arrive as Shift+Tab, Ctrl+Alt+Backspace…
+fn wait_for_modifiers_up() {
+    let held = || [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(key_held);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while held() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 /// Erases `erase` characters and types `text` (as Unicode keystrokes, so the clipboard is
@@ -788,7 +805,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WM_EXPAND => {
                 let text = SNIPPETS.lock().ok().and_then(|s| s.get(wparam.0).map(|(_, t)| t.clone()));
                 if let Some(text) = text {
-                    type_text(lparam.0 as usize, &crate::snippets::expand(&text));
+                    // Not on this thread: it runs the keyboard hook, and reading the clipboard
+                    // for {clipboard} can wait on another app. A hook that stalls gets removed.
+                    let erase = lparam.0 as usize;
+                    let _ = std::thread::Builder::new().name("expand".into()).stack_size(256 * 1024).spawn(move || {
+                        let text = crate::snippets::expand(&text);
+                        wait_for_modifiers_up();
+                        type_text(erase, &text);
+                    });
                 }
                 LRESULT(0)
             }

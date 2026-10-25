@@ -315,7 +315,8 @@ pub(crate) fn parse_list2(b: &[u8]) -> Option<Vec<FileHit>> {
         Some(String::from_utf16_lossy(&units))
     };
 
-    let num_items = dword(4)? as usize;
+    // Each item has an 8-byte header in the reply: a bad count can't ask for more than fits.
+    let num_items = (dword(4)? as usize).min(b.len() / 8);
     let flags = dword(12)?;
     let mut hits = Vec::with_capacity(num_items);
     for i in 0..num_items {

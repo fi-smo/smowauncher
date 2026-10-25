@@ -67,7 +67,7 @@ fn task_xml(user: &str, exe: &str) -> String {
 }
 
 fn schtasks(args: &[&str]) -> Result<(), String> {
-    let out = Command::new("schtasks.exe")
+    let out = Command::new(crate::paths::system_exe("schtasks.exe"))
         .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -94,12 +94,55 @@ pub fn install() -> Result<String, String> {
 
 /// Where the installed copy lives. Running from a copy (not the build output) means
 /// rebuilding never fights the running launcher for the exe, and the task never points
-/// into a build folder.
+/// into a build folder. Program Files, because the task runs it with admin rights: in a
+/// folder we can write to without them, any program could swap the exe and get those
+/// rights from the task without a UAC prompt.
 pub fn install_dir() -> std::path::PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default()
-        .join(r"Programs\Smowauncher")
+    crate::paths::program_files().join("Smowauncher")
+}
+
+/// Where versions before 0.10 installed themselves (see `migrate`).
+pub fn legacy_install_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|l| std::path::PathBuf::from(l).join(r"Programs\Smowauncher"))
+}
+
+fn runs_from(dir: &std::path::Path) -> bool {
+    let (Ok(me), Ok(dir)) = (std::env::current_exe(), std::fs::canonicalize(dir)) else { return false };
+    std::fs::canonicalize(me).is_ok_and(|m| m.parent() == Some(dir.as_path()))
+}
+
+/// This process is an installed copy from before 0.10.
+pub fn is_legacy_copy() -> bool {
+    legacy_install_dir().is_some_and(|d| runs_from(&d))
+}
+
+/// Deletes the files a pre-0.10 install left (never anything else: it's a folder any
+/// program can rearrange) and the folder itself if that leaves it empty.
+pub fn remove_legacy_install() {
+    let Some(dir) = legacy_install_dir() else { return };
+    if runs_from(&dir) {
+        return;
+    }
+    let ours = |n: &str| matches!(n, "smowauncher.exe" | "smowauncher.new.exe" | "smowauncher.old.exe");
+    let files = crate::paths::own_files(&dir, ours);
+    if files.is_empty() {
+        return;
+    }
+    for f in files {
+        let _ = std::fs::remove_file(f);
+    }
+    let _ = std::fs::remove_dir(&dir);
+    log::info!("install: removed the old copy in {}", dir.display());
+}
+
+/// An elevated copy installed before 0.10 (in `%LOCALAPPDATA%`) moves itself to Program
+/// Files and points the logon task there. Returns the new exe to restart into.
+pub fn migrate() -> Result<std::path::PathBuf, String> {
+    let exe = copy_self()?;
+    create_task(&exe)?;
+    register(&exe);
+    log::info!("install: moved to {}", exe.display());
+    Ok(exe)
 }
 
 /// Asks a running instance to quit and waits (up to 3 s) for it to go away.
@@ -139,8 +182,8 @@ fn copy_self() -> Result<std::path::PathBuf, String> {
     Ok(target)
 }
 
-/// `--update`: replaces the installed copy with this exe and restarts it. Needs no UAC,
-/// because the scheduled task already exists and only its target file changes.
+/// `--update`: replaces the installed copy with this exe and restarts it. Asks for admin
+/// rights (UAC) unless it already has them, since the installed copy is in Program Files.
 pub fn update() -> Result<(), String> {
     // Launched from a packaged (MSIX) app — e.g. a terminal inside one — our AppData writes
     // would be silently redirected into that package's private storage. Re-run through
@@ -149,19 +192,30 @@ pub fn update() -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         return shell::run_via_explorer(&exe.to_string_lossy(), "--update");
     }
-    if !install_dir().join("smowauncher.exe").exists() {
+    if !is_installed() {
         return Err("Smowauncher isn't installed yet — run it with --install first.".into());
     }
-    stop_running_instance();
-    let exe = copy_self()?;
-    register(&exe);
-    run_task()
+    if shell::is_elevated() {
+        return install_elevated();
+    }
+    match shell::run_self_elevated("--install-elevated")? {
+        0 => Ok(()),
+        code => Err(format!("Elevated installer exited with code {code}.")),
+    }
 }
 
 /// Does the actual work; must run elevated.
 pub fn install_elevated() -> Result<(), String> {
     stop_running_instance();
     let exe = copy_self()?;
+    create_task(&exe)?;
+    register(&exe);
+    remove_legacy_install();
+    run_task()
+}
+
+/// Creates (or replaces) the logon task that starts `exe` elevated.
+fn create_task(exe: &std::path::Path) -> Result<(), String> {
     let user = format!(
         "{}\\{}",
         std::env::var("USERDOMAIN").unwrap_or_default(),
@@ -171,13 +225,13 @@ pub fn install_elevated() -> Result<(), String> {
     // schtasks expects UTF-16 with BOM for encoding="UTF-16".
     let mut bytes = vec![0xFF, 0xFE];
     bytes.extend(xml.encode_utf16().flat_map(|u| u.to_le_bytes()));
-    let path = std::env::temp_dir().join("smowauncher-task.xml");
+    // Next to the exe, where only administrators can write: in %TEMP% another program
+    // could swap the file between writing and registering it.
+    let path = install_dir().join("task.xml");
     std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
     let result = schtasks(&["/Create", "/TN", TASK_NAME, "/XML", &path.to_string_lossy(), "/F"]);
     let _ = std::fs::remove_file(&path);
-    result?;
-    register(&exe);
-    run_task()
+    result
 }
 
 /// Starts the logon task now (elevated, without a UAC prompt).
@@ -194,48 +248,57 @@ pub fn is_installed() -> bool {
 /// by an administrator: it should let the logon task start it elevated instead, or the Win
 /// key wouldn't work over admin windows. Standard users can't elevate, so they run as is.
 pub fn should_hand_off() -> bool {
-    !shell::is_elevated() && shell::can_elevate() && crate::update::is_installed_copy() && is_installed()
+    !shell::is_elevated() && shell::can_elevate() && (crate::update::is_installed_copy() || is_legacy_copy()) && is_installed()
 }
 
 /// `--uninstall`: stops Smowauncher and removes the task, the Start menu shortcut, the
 /// "Installed apps" entry and the program folder. Settings and history are kept.
 pub fn uninstall() -> Result<String, String> {
     stop_running_instance();
-    if is_installed() {
+    if is_installed() || install_dir().exists() {
+        // Both need admin rights; the elevated copy also waits for us to exit before it
+        // deletes the folder (we may be running from it).
         if shell::is_elevated() {
-            uninstall_elevated()?;
+            uninstall_elevated(None)?;
         } else {
-            match shell::run_self_elevated("--uninstall-elevated")? {
+            match shell::run_self_elevated(&format!("--uninstall-elevated {}", std::process::id()))? {
                 0 => {}
                 code => return Err(format!("Elevated uninstaller exited with code {code}.")),
             }
         }
     }
     unregister();
-    remove_install_dir_after_exit();
+    remove_legacy_install();
     Ok(format!(
         "Smowauncher has been uninstalled.\n\nYour settings and history are still in {}; delete that folder to remove them too.",
         crate::paths::config_dir().display()
     ))
 }
 
-pub fn uninstall_elevated() -> Result<(), String> {
-    schtasks(&["/Delete", "/TN", TASK_NAME, "/F"])
+/// Removes the task and (once `parent` and this process have exited) the program folder.
+pub fn uninstall_elevated(parent: Option<u32>) -> Result<(), String> {
+    if is_installed() {
+        schtasks(&["/Delete", "/TN", TASK_NAME, "/F"])?;
+    }
+    remove_install_dir_after_exit(parent);
+    Ok(())
 }
 
-/// Deletes the program folder once this process has exited (it may be running from there).
-fn remove_install_dir_after_exit() {
+/// Deletes the program folder once these processes have exited (they may run from there).
+fn remove_install_dir_after_exit(parent: Option<u32>) {
     let dir = install_dir();
     if !dir.exists() {
         return;
     }
+    let pids: Vec<String> = std::iter::once(std::process::id()).chain(parent).map(|p| p.to_string()).collect();
     let script = format!(
         "Wait-Process -Id {} -ErrorAction SilentlyContinue; Remove-Item -LiteralPath '{}' -Recurse -Force",
-        std::process::id(),
+        pids.join(","),
         dir.display().to_string().replace('\'', "''")
     );
-    let spawned = Command::new("powershell.exe")
+    let spawned = Command::new(crate::paths::system_exe(r"WindowsPowerShell\v1.0\powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .current_dir(crate::paths::system_exe("")) // not the folder it deletes
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
     if let Err(e) = spawned {

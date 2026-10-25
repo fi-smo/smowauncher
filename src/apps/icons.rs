@@ -40,10 +40,10 @@ pub fn cache_path(app_id: &str, size: u32) -> PathBuf {
 /// Removes icons from older cache versions or other sizes (e.g. after a DPI change).
 fn remove_stale(size: u32) {
     let suffix = cache_suffix(size);
-    let Ok(dir) = std::fs::read_dir(crate::paths::icon_dir()) else { return };
-    for entry in dir.flatten() {
-        if !entry.file_name().to_string_lossy().ends_with(&suffix) {
-            let _ = std::fs::remove_file(entry.path());
+    let ours = |name: &str| name.ends_with(".bin") && name.get(..16).is_some_and(|h| crate::paths::is_hashed_name(h, ""));
+    for file in crate::paths::own_files(&crate::paths::icon_dir(), ours) {
+        if !file.to_string_lossy().ends_with(&suffix) {
+            let _ = std::fs::remove_file(file);
         }
     }
 }

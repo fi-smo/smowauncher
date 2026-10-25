@@ -62,12 +62,13 @@ impl Calculator {
         // A comma locale still lets people type "3.5": only switch fend to comma parsing
         // when the input actually uses a comma as decimal separator.
         let comma_input = self.comma_locale && expression.contains(',') && !expression.contains('.');
-        // Both separators ("1,5+2.5"): each number uses its own decimal separator. Read as
-        // dot input, fend would take "1,5" for fifteen.
-        let input = if self.comma_locale && !comma_input && expression.contains(',') {
-            decimal_commas_to_points(&expression)
-        } else {
+        // Read as dot input, fend takes "1,5" for fifteen. With both separators ("1,5+2.5")
+        // in a comma locale, each number uses its own decimal separator; in a dot locale, a
+        // comma that isn't grouping thousands ("1,000") is a decimal comma too.
+        let input = if comma_input || !expression.contains(',') {
             expression.clone()
+        } else {
+            decimal_commas_to_points(&expression, !self.comma_locale)
         };
         self.ctx.set_decimal_separator_style(if comma_input { DecimalSeparatorStyle::Comma } else { DecimalSeparatorStyle::Dot });
         let deadline = Deadline(std::time::Instant::now());
@@ -266,14 +267,16 @@ fn round_money(result: &str) -> String {
     format!("{} {rest}", if comma { s.replace('.', ",") } else { s })
 }
 
-/// "1,5+2.5" → "1.5+2.5" (only commas between digits).
-fn decimal_commas_to_points(s: &str) -> String {
+/// "1,5+2.5" → "1.5+2.5" (only commas between digits). With `keep_grouping`, commas
+/// followed by exactly three digits stay ("1,000").
+fn decimal_commas_to_points(s: &str, keep_grouping: bool) -> String {
     let b: Vec<char> = s.chars().collect();
     b.iter()
         .enumerate()
         .map(|(i, &c)| {
             let between_digits = i > 0 && i + 1 < b.len() && b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit();
-            if c == ',' && between_digits { '.' } else { c }
+            let digits_after = b[i + 1..].iter().take_while(|d| d.is_ascii_digit()).count();
+            if c == ',' && between_digits && !(keep_grouping && digits_after == 3) { '.' } else { c }
         })
         .collect()
 }
@@ -393,5 +396,12 @@ mod tests {
         assert_eq!(c.evaluate("1.5+1").unwrap().result, "2,5");
         assert_eq!(c.evaluate("1,5+2.5").unwrap().result, "4");
         assert_eq!(c.evaluate("0,25*2.5").unwrap().result, "0,625");
+    }
+
+    #[test]
+    fn decimal_commas_in_a_dot_locale() {
+        assert_eq!(eval("1,5+2.5").as_deref(), Some("4"));
+        assert_eq!(eval("1,5*2").as_deref(), Some("3"));
+        assert_eq!(eval("1,000+1").as_deref(), Some("1001"));
     }
 }

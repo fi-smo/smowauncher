@@ -349,7 +349,12 @@ pub fn save(cfg: &Config) -> Result<(), String> {
     let fresh: toml_edit::DocumentMut =
         toml::to_string(cfg).map_err(|e| e.to_string())?.parse().map_err(|e: toml_edit::TomlError| e.to_string())?;
     let text = std::fs::read_to_string(&path).unwrap_or_else(|_| DEFAULT_CONFIG.to_owned());
-    let mut doc: toml_edit::DocumentMut = text.parse().unwrap_or_else(|_| DEFAULT_CONFIG.parse().expect("default config parses"));
+    // A file that doesn't load means we're running on defaults: saving those into it would
+    // replace the user's settings. Leave it for them to fix.
+    if let Err(e) = toml::from_str::<Config>(&text) {
+        return Err(format!("config.toml has an error, so nothing was saved. Fix it first:\n{e}"));
+    }
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| e.to_string())?;
     merge_table(doc.as_table_mut(), fresh.as_table());
     let tmp = path.with_extension("toml.tmp");
     std::fs::write(&tmp, doc.to_string()).map_err(|e| e.to_string())?;
@@ -374,7 +379,13 @@ fn merge_table(dst: &mut toml_edit::Table, src: &toml_edit::Table) {
             other => other.clone(),
         };
         match (dst.get_mut(key), &item) {
-            (Some(Item::Table(d)), Item::Table(s)) => merge_table(d, s),
+            (Some(Item::Table(d)), Item::Table(s)) => {
+                merge_table(d, s);
+                // A map (aliases) written as its own [table]: drop the entries that were removed.
+                if key == "aliases" {
+                    d.retain(|k, _| s.contains_key(k));
+                }
+            }
             // Small maps (aliases) stay the inline tables the default config uses.
             (Some(Item::Value(toml_edit::Value::InlineTable(d))), Item::Table(s)) => {
                 let decor = d.decor().clone();
@@ -567,6 +578,17 @@ win_key = false").unwrap();
         assert!(text.contains("aliases = { ff = \"Firefox\" }"), "{text}");
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn merge_removes_aliases_from_a_table() {
+        let mut doc: toml_edit::DocumentMut = "[shortcuts.aliases]\nff = \"Firefox\"\nvs = \"Visual Studio\"\n".parse().unwrap();
+        let mut cfg = Config::default();
+        cfg.shortcuts.aliases.insert("vs".into(), "Visual Studio".into());
+        let fresh: toml_edit::DocumentMut = toml::to_string(&cfg).unwrap().parse().unwrap();
+        merge_table(doc.as_table_mut(), fresh.as_table());
+        let back: Config = toml::from_str(&doc.to_string()).unwrap();
+        assert_eq!(back.shortcuts.aliases.keys().collect::<Vec<_>>(), ["vs"]);
     }
 
     #[test]

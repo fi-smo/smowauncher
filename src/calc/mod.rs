@@ -62,15 +62,22 @@ impl Calculator {
         // A comma locale still lets people type "3.5": only switch fend to comma parsing
         // when the input actually uses a comma as decimal separator.
         let comma_input = self.comma_locale && expression.contains(',') && !expression.contains('.');
+        // Both separators ("1,5+2.5"): each number uses its own decimal separator. Read as
+        // dot input, fend would take "1,5" for fifteen.
+        let input = if self.comma_locale && !comma_input && expression.contains(',') {
+            decimal_commas_to_points(&expression)
+        } else {
+            expression.clone()
+        };
         self.ctx.set_decimal_separator_style(if comma_input { DecimalSeparatorStyle::Comma } else { DecimalSeparatorStyle::Dot });
         let deadline = Deadline(std::time::Instant::now());
-        let out = fend_core::evaluate_with_interrupt(&expression, &mut self.ctx, &deadline).ok()?;
+        let out = fend_core::evaluate_with_interrupt(&input, &mut self.ctx, &deadline).ok()?;
         let mut result = out.get_main_result().trim().to_owned();
         if result.is_empty() || result.contains("approx.") && result.len() > 80 {
             return None;
         }
         // Nothing was computed ("42" → "42").
-        if normalize(&result) == normalize(&expression) {
+        if normalize(&result) == normalize(&input) {
             return None;
         }
         if self.comma_locale && !comma_input {
@@ -259,6 +266,18 @@ fn round_money(result: &str) -> String {
     format!("{} {rest}", if comma { s.replace('.', ",") } else { s })
 }
 
+/// "1,5+2.5" → "1.5+2.5" (only commas between digits).
+fn decimal_commas_to_points(s: &str) -> String {
+    let b: Vec<char> = s.chars().collect();
+    b.iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let between_digits = i > 0 && i + 1 < b.len() && b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit();
+            if c == ',' && between_digits { '.' } else { c }
+        })
+        .collect()
+}
+
 /// "1234.5 kg" → "1234,5 kg" (only decimal points between digits).
 fn to_comma_decimals(s: &str) -> String {
     let b: Vec<char> = s.chars().collect();
@@ -372,5 +391,7 @@ mod tests {
         assert_eq!(c.evaluate("3,5*2").unwrap().result, "7");
         assert_eq!(c.evaluate("1,5+1").unwrap().result, "2,5");
         assert_eq!(c.evaluate("1.5+1").unwrap().result, "2,5");
+        assert_eq!(c.evaluate("1,5+2.5").unwrap().result, "4");
+        assert_eq!(c.evaluate("0,25*2.5").unwrap().result, "0,625");
     }
 }

@@ -181,13 +181,15 @@ pub fn ask(cfg: &Config, key: &str, messages: Vec<(Role, String)>, on_event: imp
         .name("ai".into())
         .spawn(move || {
             let mut buf = String::new();
+            let mut raw: Vec<u8> = Vec::new();
             let mut finished = false;
             let mut emit = |e: Event| on_event(e);
             let result = crate::platform::http::post_stream("api.anthropic.com", "/v1/messages", &headers, body.as_bytes(), |chunk| {
                 if stop.load(Ordering::Relaxed) {
                     return false;
                 }
-                buf.push_str(&String::from_utf8_lossy(chunk).replace("\r\n", "\n"));
+                raw.extend_from_slice(chunk);
+                buf.push_str(&take_text(&mut raw).replace("\r\n", "\n"));
                 finished = parse_sse(&mut buf, &mut emit);
                 !finished
             });
@@ -204,9 +206,38 @@ pub fn ask(cfg: &Config, key: &str, messages: Vec<(Role, String)>, on_event: imp
     cancel
 }
 
+/// The complete text at the start of `raw`, leaving what may continue in the next chunk: a
+/// letter split between two network reads (ł is two bytes), or a "\r" whose "\n" follows.
+fn take_text(raw: &mut Vec<u8>) -> String {
+    let mut end = match std::str::from_utf8(raw) {
+        Ok(_) => raw.len(),
+        Err(e) if e.error_len().is_none() => e.valid_up_to(), // cut off mid-letter
+        Err(_) => raw.len(),                                   // really invalid: decode lossily
+    };
+    if end > 0 && raw[end - 1] == b'\r' {
+        end -= 1;
+    }
+    let text = String::from_utf8_lossy(&raw[..end]).into_owned();
+    raw.drain(..end);
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_letters() {
+        let all = "zażółć\r\ngęślą".as_bytes();
+        for cut in 0..all.len() {
+            let mut raw = all[..cut].to_vec();
+            // As the stream does it: each piece on its own.
+            let mut text = take_text(&mut raw).replace("\r\n", "\n");
+            raw.extend_from_slice(&all[cut..]);
+            text += &take_text(&mut raw).replace("\r\n", "\n");
+            assert_eq!(text, "zażółć\ngęślą", "cut at {cut}");
+        }
+    }
 
     #[test]
     fn body_shape() {

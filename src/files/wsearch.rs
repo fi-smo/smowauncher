@@ -277,16 +277,20 @@ fn start_helper() -> Option<Helper> {
 
 /// Queues a search; results arrive through the sink as `Event::Results`.
 pub fn query(generation: u32, text: &str, max: u32) {
-    let mut helper = HELPER.lock().unwrap();
-    if helper.is_none() {
-        *helper = start_helper();
-    }
+    let mut helper = HELPER.lock().unwrap_or_else(|e| e.into_inner());
     let clean: String = text.chars().map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c }).collect();
-    let ok = helper.as_mut().is_some_and(|h| writeln!(h.stdin, "{generation}\t{max}\t{clean}").and_then(|_| h.stdin.flush()).is_ok());
-    if !ok {
-        // The helper died (or never started); retry with a fresh one next time.
+    // Twice: the helper exits after a minute without queries, and writing to it then fails.
+    for _ in 0..2 {
+        if helper.as_mut().is_none_or(|h| !matches!(h.child.try_wait(), Ok(None))) {
+            *helper = start_helper();
+        }
+        let ok = helper.as_mut().is_some_and(|h| writeln!(h.stdin, "{generation}\t{max}\t{clean}").and_then(|_| h.stdin.flush()).is_ok());
+        if ok {
+            return;
+        }
         if let Some(mut h) = helper.take() {
             let _ = h.child.kill();
+            let _ = h.child.wait();
         }
     }
 }

@@ -39,8 +39,12 @@ pub enum IndexEvent {
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+/// A normal run takes well under a second (a first run, extracting every icon, seconds).
+/// One that takes this long is stuck in some shell extension: kill it.
+const INDEX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
-/// Spawns the indexer process; `on_event` is called from a background thread.
+/// Spawns the indexer process; `on_event` is called from a background thread. It always
+/// ends with `IconsReady` or `Failed`, even when the process crashes or hangs.
 pub fn index_async(icon_size: u32, on_event: impl Fn(IndexEvent) + Send + 'static) {
     std::thread::Builder::new()
         .name("indexer-pipe".into())
@@ -62,9 +66,19 @@ pub fn index_async(icon_size: u32, on_event: impl Fn(IndexEvent) + Send + 'stati
                 Ok(c) => c,
                 Err(e) => return on_event(IndexEvent::Failed(e.to_string())),
             };
-            let mut reader = BufReader::new(child.stdout.take().expect("piped stdout"));
+            let stdout = child.stdout.take().expect("piped stdout");
+            let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+            let (done, finished) = std::sync::mpsc::channel::<()>();
+            let watched = child.clone();
+            let _ = std::thread::Builder::new().name("indexer-watchdog".into()).stack_size(64 * 1024).spawn(move || {
+                if finished.recv_timeout(INDEX_TIMEOUT) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    log::error!("index: the indexer is stuck after {} s; killing it", INDEX_TIMEOUT.as_secs());
+                    let _ = watched.lock().unwrap_or_else(|e| e.into_inner()).kill(); // ends the read below
+                }
+            });
+            let mut reader = BufReader::new(stdout);
             let mut line = String::new();
-            let mut got_apps = false;
+            let (mut got_apps, mut got_icons) = (false, false);
             while reader.read_line(&mut line).unwrap_or(0) > 0 {
                 let l = line.trim_end();
                 if let Some(json) = l.strip_prefix("APPS ") {
@@ -76,13 +90,19 @@ pub fn index_async(icon_size: u32, on_event: impl Fn(IndexEvent) + Send + 'stati
                         Err(e) => on_event(IndexEvent::Failed(e.to_string())),
                     }
                 } else if l == "ICONS" {
+                    got_icons = true;
                     on_event(IndexEvent::IconsReady);
                 }
                 line.clear();
             }
-            let _ = child.wait();
+            let _ = done.send(());
+            let status = child.lock().unwrap_or_else(|e| e.into_inner()).wait();
             if !got_apps {
-                on_event(IndexEvent::Failed("indexer produced no output".into()));
+                on_event(IndexEvent::Failed(format!("indexer produced no output ({status:?})")));
+            } else if !got_icons {
+                // The app list arrived; show what icons there are rather than wait forever.
+                log::warn!("index: the indexer ended before extracting all icons ({status:?})");
+                on_event(IndexEvent::IconsReady);
             }
         })
         .expect("spawn indexer thread");

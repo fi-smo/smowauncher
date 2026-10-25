@@ -1872,18 +1872,53 @@ impl App {
             self.ui.set_status(format!("{count} apps").into());
         }
 
+        // Keep the same item selected, wherever it moved: results arriving above it (files
+        // push apps out, a calculator row appears) mustn't make Enter open something else.
         let selected = self.ui.get_selected();
-        let keep = keep_selection && selected >= 0 && (selected as usize) < rows.len();
+        let kept = if keep_selection && selected >= 0 {
+            let id = self.rows.get(selected as usize).and_then(|r| self.row_id(r));
+            id.and_then(|id| rows.iter().position(|r| self.row_id(r).as_ref() == Some(&id)))
+        } else {
+            None
+        };
         self.rows = rows;
         if self.model.row_count() > 0 || !items.is_empty() {
             self.model.set_vec(items);
         }
-        if !keep {
-            self.ui.set_selected(0);
-            self.ui.invoke_reset_scroll();
-            self.ui.set_actions_open(false);
+        match kept {
+            Some(i) => {
+                if i as i32 != selected {
+                    self.ui.set_selected(i as i32);
+                }
+            }
+            None => {
+                self.ui.set_selected(0);
+                self.ui.invoke_reset_scroll();
+                self.ui.set_actions_open(false);
+            }
         }
         self.update_preview();
+    }
+
+    /// What a row shows, independent of its position in the list.
+    fn row_id(&self, row: &Row) -> Option<String> {
+        Some(match row {
+            Row::App(i) => format!("app:{}", self.apps.get(*i)?.id),
+            Row::File(h) => format!("file:{}", h.path),
+            Row::Hint(_) => "hint".into(),
+            Row::Calc(_) => "calc".into(),
+            Row::Web(w) => format!("web:{}", w.url),
+            Row::Window(w) => format!("window:{}", w.hwnd),
+            Row::Clip(i) => format!("clip:{i}"),
+            Row::Emoji(i) => format!("emoji:{i}"),
+            Row::Snippet(i) => format!("snippet:{i}"),
+            Row::AiAsk(_) => "ask".into(),
+            Row::AiCommand(i) => format!("ai:{i}"),
+            Row::ExtItem(i) => format!("ext-item:{i}"),
+            Row::ExtEntry(i) => format!("ext:{i}"),
+            Row::ExtError(_) => "ext-error".into(),
+            Row::AliasPrompt(_) => "alias".into(),
+        })
     }
 
     // ---------------------------------------------------------------- preview panel
@@ -2715,6 +2750,9 @@ The app and its data will be removed from this PC.", app.name)) {
         if reindex {
             self.start_index();
         }
+        // Snippet and AI command rows are indices into the config: rebuild them for the new one.
+        let q = self.ui.get_query();
+        self.update_results(&q);
     }
 }
 

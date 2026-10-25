@@ -78,9 +78,23 @@ fn forget(e: &Entry) {
 
 impl History {
     pub fn load() -> Self {
-        let mut h: Self = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let bad = path().with_extension("json.bad");
+        let mut h: Self = match std::fs::read(path()) {
+            Err(_) => Self::default(),
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(h) => h,
+                Err(e) => {
+                    // Keep it (and its images) rather than overwrite it with an empty history.
+                    log::error!("clipboard: history file is damaged ({e}); kept as {}", bad.display());
+                    let _ = std::fs::rename(path(), &bad);
+                    Self::default()
+                }
+            },
+        };
         h.entries.retain(|e| e.image.as_ref().is_none_or(|i| is_image_name(&i.file)));
-        h.remove_orphan_images();
+        if !bad.exists() {
+            h.remove_orphan_images();
+        }
         h
     }
 

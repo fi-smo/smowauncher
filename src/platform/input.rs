@@ -928,7 +928,7 @@ unsafe fn tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         add(ID_SETTINGS, "Settings…", MF_ENABLED);
         add(ID_REINDEX, "Rebuild app index", MF_ENABLED);
-        add(ID_AUTOSTART, "Start at sign-in (as admin)…", MF_ENABLED);
+        add(ID_AUTOSTART, "Start at sign-in…", MF_ENABLED);
         add(ID_UPDATES, "Check for updates", MF_ENABLED);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         add(ID_RESTART, "Restart", MF_ENABLED);

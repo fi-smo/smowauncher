@@ -154,6 +154,7 @@ impl App {
         ui.set_hide_on_blur(cfg.general.hide_on_blur);
         ui.set_fullscreen_passthrough(cfg.general.fullscreen_passthrough);
         ui.set_max_results(cfg.general.max_results as i32);
+        ui.set_run_as_admin(cfg.general.run_as_admin);
         ui.set_autostart_status("Checking…".into());
         ui.set_theme_index(match cfg.appearance.theme.to_lowercase().as_str() {
             "dark" => 1,
@@ -300,11 +301,13 @@ impl App {
             on_ui(move |a| {
                 if let Some(s) = &a.settings {
                     s.ui.set_autostart_installed(installed);
+                    let admin = a.cfg.general.run_as_admin;
                     s.ui.set_autostart_status(
-                        if installed {
-                            "Starts with admin rights when you sign in, so the Windows key works over admin windows too."
-                        } else {
-                            "Not set up. Needs one admin prompt."
+                        match (installed, admin) {
+                            (true, true) => "Starts with admin rights when you sign in.",
+                            (true, false) => "Starts when you sign in.",
+                            (false, true) => "Not set up. Needs one admin prompt.",
+                            (false, false) => "Not set up.",
                         }
                         .into(),
                     );
@@ -606,12 +609,56 @@ impl App {
         }
     }
 
+    /// "Work over admin windows". On: reinstall in admin mode (UAC; the installer stops us and
+    /// starts the elevated copy). Off: an elevated copy restarts, and main() reinstalls it
+    /// without admin rights.
+    fn set_admin_mode(&mut self, admin: bool) {
+        let mut cfg = self.cfg.clone();
+        cfg.general.run_as_admin = admin;
+        if let Err(e) = config::save(&cfg) {
+            self.settings_message(&format!("Couldn't save config.toml: {e}"));
+            if let Some(s) = &self.settings {
+                s.ui.set_run_as_admin(!admin);
+            }
+            return;
+        }
+        self.cfg = cfg;
+        if !admin && shell::is_elevated() && autostart::is_installed_copy() {
+            log::info!("install: switching to run without admin rights");
+            self.exit = super::Exit::Restart;
+            let _ = slint::quit_event_loop();
+            return;
+        }
+        self.settings_message(if admin { "Asking for admin rights…" } else { "Switching to run without admin rights…" });
+        std::thread::spawn(move || {
+            let result = if autostart::is_installed() { autostart::install(admin).map(Some) } else { Ok(None) };
+            on_ui(move |a| match result {
+                Ok(Some(done)) => a.settings_message(&done),
+                Ok(None) => a.settings_message("Takes effect when you set up Start at sign-in."),
+                Err(e) => {
+                    log::warn!("install: switching admin mode failed: {e}");
+                    let mut cfg = a.cfg.clone();
+                    cfg.general.run_as_admin = !admin;
+                    if config::save(&cfg).is_ok() {
+                        a.cfg = cfg;
+                    }
+                    if let Some(s) = &a.settings {
+                        s.ui.set_run_as_admin(!admin);
+                    }
+                    a.settings_message(&format!("Not changed: {e}"));
+                }
+            });
+        });
+    }
+
     fn settings_action(&mut self, id: &str) {
         match id {
+            "admin-mode-on" | "admin-mode-off" => self.set_admin_mode(id == "admin-mode-on"),
             "autostart-install" | "autostart-remove" => {
                 let install = id == "autostart-install";
+                let admin = self.cfg.general.run_as_admin;
                 std::thread::spawn(move || {
-                    let result = if install { autostart::install() } else { autostart::uninstall() };
+                    let result = if install { autostart::install(admin) } else { autostart::uninstall() };
                     on_ui(move |a| {
                         a.settings_message(&result.unwrap_or_else(|e| format!("Failed: {e}")));
                         a.refresh_autostart_status();

@@ -73,13 +73,15 @@ fn main() {
         }
         "--install" | "--uninstall" => {
             logging::init("setup");
-            let r = if cmd == "--install" { autostart::install() } else { autostart::uninstall() };
+            let r = if cmd == "--install" { autostart::install(config::load().general.run_as_admin) } else { autostart::uninstall() };
             message_box(&r.unwrap_or_else(|e| format!("Failed:\n{e}")));
             return;
         }
         "--install-elevated" => {
             logging::init("setup");
-            std::process::exit(exit_code(autostart::install_elevated()));
+            // `--install-elevated --normal`: a normal install replacing an admin-mode one.
+            let admin = args.get(2).is_none_or(|a| a != "--normal");
+            std::process::exit(exit_code(autostart::install_as(admin)));
         }
         "--uninstall-elevated" => {
             logging::init("setup");
@@ -216,15 +218,14 @@ fn main() {
         }
         "--stage-update" => {
             // Developer aid: have the running installed copy update to a local build, through
-            // the same handover and rollback as a downloaded release. Admin only: the install
-            // folder is in Program Files, and the running copy only takes the message from
-            // elevated senders.
+            // the same handover and rollback as a downloaded release. An admin-mode install is
+            // in Program Files, and takes the message only from elevated senders.
             let Some(exe) = args.get(2) else {
                 println!("usage: smowauncher --stage-update <path to smowauncher.exe>");
                 return;
             };
-            if !platform::shell::is_elevated() {
-                println!("run this from an elevated (admin) terminal");
+            if autostart::install_dir() == autostart::admin_dir() && !platform::shell::is_elevated() {
+                println!("Smowauncher runs with admin rights: run this from an elevated (admin) terminal");
                 return;
             }
             match update::stage_local(std::path::Path::new(exe)) {
@@ -238,7 +239,7 @@ fn main() {
         }
         "--update" => {
             logging::init("setup");
-            if let Err(e) = autostart::update() {
+            if let Err(e) = autostart::update(config::load().general.run_as_admin) {
                 message_box(&format!("Update failed:\n{e}"));
                 std::process::exit(1);
             }
@@ -278,7 +279,8 @@ fn main() {
     if cmd.is_empty() && autostart::should_hand_off() && hand_off_to_task() {
         return;
     }
-    if matches!(cmd, "" | "--restart") && autostart::is_legacy_copy() && platform::shell::is_elevated() && move_to_program_files() {
+    let cfg = config::load();
+    if matches!(cmd, "" | "--restart") && fix_install(&cfg) {
         return;
     }
     log::info!(
@@ -304,15 +306,16 @@ fn main() {
     }
     update::remove_stale_download();
     if update::is_installed_copy() {
-        std::thread::spawn(autostart::remove_legacy_install);
+        // Left behind when the install moved to Program Files.
+        std::thread::spawn(autostart::remove_user_copy);
     }
     install_crash_handlers();
-    let cfg = config::load();
     match app::run(cfg) {
         Ok(app::Exit::Quit) => {}
         Ok(app::Exit::Restart) => {
             instance::release();
-            if let Err(e) = spawn_self(&[]) {
+            // It waits for us to exit (we may be running from a folder it's about to delete).
+            if let Err(e) = spawn_self(&["--restart", &std::process::id().to_string()]) {
                 log::error!("restart failed: {e}");
                 message_box(&format!("Smowauncher could not restart:\n{e}"));
             }
@@ -343,19 +346,30 @@ fn hand_off_to_task() -> bool {
     !instance::acquire()
 }
 
-/// A pre-0.10 install runs from `%LOCALAPPDATA%`, which any program can write to: move to
-/// Program Files and restart from there. Returns true when the new copy took over.
-fn move_to_program_files() -> bool {
-    let exe = match autostart::migrate() {
-        Ok(exe) => exe,
+/// An elevated installed copy whose install doesn't match `run_as_admin` (see
+/// `autostart::Fix`) changes it and restarts. Returns true when the new copy took over.
+fn fix_install(cfg: &config::Config) -> bool {
+    let fix = autostart::needed_fix(cfg.general.run_as_admin);
+    if fix == autostart::Fix::None {
+        return false;
+    }
+    let (exe, admin) = match autostart::apply_fix(&fix) {
+        Ok(r) => r,
         Err(e) => {
-            log::error!("install: could not move to Program Files ({e}); running from the old folder");
+            log::error!("install: could not change the install ({fix:?}): {e}; running as is");
             return false;
         }
     };
     instance::release();
-    match std::process::Command::new(&exe).arg("--restart").arg(std::process::id().to_string()).spawn() {
-        Ok(_) => true,
+    // With admin rights, we start it (it gets ours). Without, the task does: it now starts
+    // Smowauncher as a normal program.
+    let started = if admin {
+        std::process::Command::new(&exe).arg("--restart").arg(std::process::id().to_string()).spawn().map(drop).map_err(|e| e.to_string())
+    } else {
+        autostart::run_task()
+    };
+    match started {
+        Ok(()) => true,
         Err(e) => {
             log::error!("install: could not start {}: {e}", exe.display());
             !instance::acquire()

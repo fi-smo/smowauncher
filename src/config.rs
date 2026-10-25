@@ -18,13 +18,16 @@ hide_on_blur = true
 # Don't capture the Win key while a fullscreen game / presentation is running.
 fullscreen_passthrough = true
 max_results = 30
+# Run with admin rights, so the Windows key and pasting also work over apps that run as
+# administrator. Switch it in Settings: turning it on reinstalls Smowauncher (one admin prompt).
+run_as_admin = false
 
 [appearance]
 # "system" (follow Windows' app mode), "dark" or "light".
 theme = "system"
 # "acrylic" (translucent blur) or "solid".
 backdrop = "acrylic"
-# "software" (CPU, ~10 MB RAM) or "femtovg" (OpenGL; GPU drivers add 50-150 MB RAM). Restart required.
+# "software" (CPU, ~15 MB RAM) or "femtovg" (OpenGL; the GPU driver adds 100-200 MB RAM). Restart required.
 renderer = "software"
 # Release memory back to Windows shortly after the launcher is hidden.
 trim_memory_on_hide = true
@@ -149,6 +152,7 @@ pub struct General {
     pub hide_on_blur: bool,
     pub fullscreen_passthrough: bool,
     pub max_results: usize,
+    pub run_as_admin: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -301,6 +305,7 @@ impl Default for General {
             hide_on_blur: true,
             fullscreen_passthrough: true,
             max_results: 30,
+            run_as_admin: false,
         }
     }
 }

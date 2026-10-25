@@ -262,6 +262,7 @@ export component SettingsWindow inherits Window {
     in-out property <int> max-results;
     in property <string> autostart-status;
     in property <bool> autostart-installed;
+    in-out property <bool> run-as-admin;
     // Appearance
     in-out property <int> theme-index;
     in-out property <int> backdrop-index;
@@ -447,6 +448,11 @@ export component SettingsWindow inherits Window {
                                 text: root.autostart-installed ? "Remove" : "Set up…";
                                 clicked => { root.action(root.autostart-installed ? "autostart-remove" : "autostart-install"); }
                             }
+                        }
+                        SettingRow {
+                            title: "Work over admin windows";
+                            description: "Runs Smowauncher with admin rights, so the Windows key and pasting also work in apps that run as administrator. Turning it on asks for admin rights once.";
+                            Switch { checked <=> root.run-as-admin; toggled => { root.action(root.run-as-admin ? "admin-mode-on" : "admin-mode-off"); } }
                         }
                     }
 
@@ -888,7 +894,7 @@ export component SettingsWindow inherits Window {
                             Button { text: "Add an Anthropic API key"; clicked => { root.page = 9; } }
                             Button { text: "Install example extensions"; clicked => { root.page = 10; root.action("ext-examples"); } }
                         }
-                        Note { text: "Start at sign-in asks for admin rights once, so the Windows key also works over admin windows."; }
+                        Note { text: "Smowauncher runs as a normal program. To make the Windows key and pasting work over apps that run as administrator too, turn on \"Work over admin windows\" in General."; }
                     }
 
                     if root.page == 6: VerticalLayout {

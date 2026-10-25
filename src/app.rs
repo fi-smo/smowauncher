@@ -189,7 +189,8 @@ struct App {
     armed: Option<(String, Instant)>,
     /// A downloaded, verified update waiting for the launcher to be idle.
     pending_update: Option<String>,
-    /// A pre-0.10 install brought up to date: restart when idle, which moves it to Program Files.
+    /// The install doesn't match `run_as_admin` (see `autostart::Fix`): restart when idle,
+    /// and main() changes it.
     move_install: bool,
     update_timer: Timer,
     /// The settings window while it's open (destroyed on close).
@@ -534,13 +535,14 @@ fn wait_for_window(attempt: u32) {
             update::signal_ready();
             Timer::single_shot(Duration::from_secs(10), || {
                 update::cleanup();
-                if autostart::is_legacy_copy() && shell::is_elevated() {
-                    log::info!("install: will restart to move to Program Files once idle");
-                    with_app(|a| {
+                with_app(|a| {
+                    let fix = autostart::needed_fix(a.cfg.general.run_as_admin);
+                    if fix != autostart::Fix::None {
+                        log::info!("install: will restart to change the install ({fix:?}) once idle");
                         a.move_install = true;
                         a.apply_update_if_idle();
-                    });
-                }
+                    }
+                });
             });
         } else if attempt < 200 {
             wait_for_window(attempt + 1);
@@ -595,8 +597,9 @@ fn handle(ev: UiEvent) {
             });
         }
         UiEvent::InstallAutostart => {
-            std::thread::spawn(|| {
-                let result = autostart::install();
+            let admin = with_app(|a| a.cfg.general.run_as_admin).unwrap_or(false);
+            std::thread::spawn(move || {
+                let result = autostart::install(admin);
                 crate::message_box(&result.unwrap_or_else(|e| format!("Autostart setup failed:\n{e}")));
             });
         }

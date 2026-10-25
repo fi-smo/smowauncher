@@ -64,8 +64,7 @@ fn old_exe() -> PathBuf {
 
 /// Only the installed copy updates itself (never a development build).
 pub fn is_installed_copy() -> bool {
-    let (Ok(me), Ok(installed)) = (std::env::current_exe(), std::fs::canonicalize(install_exe())) else { return false };
-    std::fs::canonicalize(me).is_ok_and(|m| m == installed)
+    crate::platform::autostart::is_installed_copy()
 }
 
 /// Removes the previous version left behind by an update. Only call it once this version

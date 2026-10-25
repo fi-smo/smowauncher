@@ -177,7 +177,8 @@ fn temperature(unit: &str) -> Option<&'static str> {
 fn rewrite_units(q: &str) -> String {
     let mut s = q.to_owned();
     for phrase in ["fluid ounces", "fluid ounce", "fl. oz", "fl oz"] {
-        while let Some(i) = s.to_lowercase().find(phrase) {
+        // ASCII lowercasing keeps byte offsets valid in `s`.
+        while let Some(i) = s.to_ascii_lowercase().find(phrase) {
             s.replace_range(i..i + phrase.len(), "floz");
         }
     }

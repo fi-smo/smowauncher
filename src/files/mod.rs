@@ -144,7 +144,10 @@ pub fn display_parent(path: &str) -> String {
     };
     if let Some(home) = std::env::var_os("USERPROFILE") {
         let home = home.to_string_lossy();
-        if parent.len() >= home.len() && parent[..home.len()].eq_ignore_ascii_case(&home) {
+        if let Some(head) = parent.get(..home.len())
+            && head.eq_ignore_ascii_case(&home)
+            && matches!(parent.as_bytes().get(home.len()), None | Some(b'\\'))
+        {
             return format!("~{}", &parent[home.len()..]);
         }
     }
@@ -241,6 +244,9 @@ mod tests {
         assert_eq!(badge(&h), "XLSX");
         assert_eq!(display_parent(&h.path), r"D:\work");
         assert_eq!(display_parent(r"D:\work"), r"D:\");
+        // Multi-byte names around the profile's length used to panic.
+        assert_eq!(display_parent(r"D:\Dokumenty\Ćwiczenia\x.txt"), r"D:\Dokumenty\Ćwiczenia");
+        assert_eq!(display_parent(r"Ć:\ąęśćżźół\ąęśćżźół\x"), r"Ć:\ąęśćżźół\ąęśćżźół");
         assert_eq!(badge(&hit(r"D:\work", true, 1, 0)), "Folder");
         assert!(is_executable(r"C:\x\setup.EXE"));
     }

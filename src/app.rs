@@ -673,14 +673,20 @@ fn parent_dir(path: &str) -> &str {
     }
 }
 
+/// `s` without `prefix`, compared ignoring ASCII case. Never slices inside a character.
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
+}
+
 /// Splits the query into the list it selects and the text to filter with.
 fn view_of(query: &str) -> (View, &str) {
     let t = query.trim_start();
     if t.eq_ignore_ascii_case("clip") {
         return (View::Clipboard, "");
     }
-    if t.len() > 5 && t[..5].eq_ignore_ascii_case("clip ") {
-        return (View::Clipboard, t[5..].trim());
+    if let Some(rest) = strip_prefix_ci(t, "clip ") {
+        return (View::Clipboard, rest.trim());
     }
     if let Some(rest) = t.strip_prefix('<') {
         return (View::Windows, rest.trim());
@@ -694,20 +700,20 @@ fn view_of(query: &str) -> (View, &str) {
     if let Some(rest) = t.strip_prefix("? ") {
         return (View::Ask, rest.trim());
     }
-    if t.len() > 4 && t[..4].eq_ignore_ascii_case("ask ") {
-        return (View::Ask, t[4..].trim());
+    if let Some(rest) = strip_prefix_ci(t, "ask ") {
+        return (View::Ask, rest.trim());
     }
     if t.eq_ignore_ascii_case("snip") {
         return (View::Snippets, "");
     }
-    if t.len() > 5 && t[..5].eq_ignore_ascii_case("snip ") {
-        return (View::Snippets, t[5..].trim());
+    if let Some(rest) = strip_prefix_ci(t, "snip ") {
+        return (View::Snippets, rest.trim());
     }
     if t.eq_ignore_ascii_case("emoji") {
         return (View::Emoji, "");
     }
-    if t.len() > 6 && t[..6].eq_ignore_ascii_case("emoji ") {
-        return (View::Emoji, t[6..].trim());
+    if let Some(rest) = strip_prefix_ci(t, "emoji ") {
+        return (View::Emoji, rest.trim());
     }
     (View::Normal, query)
 }
@@ -2712,6 +2718,12 @@ mod tests {
         assert!(view_of("Emoji  heart") == (View::Emoji, "heart"));
         assert!(view_of("emojis") == (View::Normal, "emojis"));
         assert!(view_of("snip") == (View::Snippets, ""));
+        // Multi-byte letters where the prefix check looks: these used to panic.
+        assert!(view_of("kawał") == (View::Normal, "kawał"));
+        assert!(view_of("zdję") == (View::Normal, "zdję"));
+        assert!(view_of("ąść") == (View::Normal, "ąść"));
+        assert!(view_of("emojię") == (View::Normal, "emojię"));
+        assert!(view_of("ask żółw") == (View::Ask, "żółw"));
         assert!(view_of("snip sig") == (View::Snippets, "sig"));
         assert!(view_of("snipping tool") == (View::Normal, "snipping tool"));
         assert!(view_of("ask why is the sky blue") == (View::Ask, "why is the sky blue"));

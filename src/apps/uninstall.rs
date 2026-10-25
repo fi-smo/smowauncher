@@ -228,7 +228,7 @@ fn split_command(command: &str) -> Option<(String, String)> {
         let end = rest.find('"')?;
         (&rest[..end], rest[end + 1..].trim())
     } else {
-        let lower = c.to_lowercase();
+        let lower = c.to_ascii_lowercase(); // same byte offsets as `c`
         let end = lower.find(".exe").map(|i| i + 4).unwrap_or(c.find(' ').unwrap_or(c.len()));
         (&c[..end], c[end..].trim())
     };
@@ -236,7 +236,7 @@ fn split_command(command: &str) -> Option<(String, String)> {
         return None;
     }
     let mut args = args.to_owned();
-    if exe.to_lowercase().ends_with("msiexec.exe") && args.len() >= 2 && args[..2].eq_ignore_ascii_case("/i") {
+    if exe.to_lowercase().ends_with("msiexec.exe") && args.get(..2).is_some_and(|a| a.eq_ignore_ascii_case("/i")) {
         args.replace_range(..2, "/X");
     }
     Some((exe.to_owned(), args))

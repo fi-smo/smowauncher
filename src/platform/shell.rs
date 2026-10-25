@@ -10,7 +10,7 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
-    CoInitializeEx, IDispatch, IServiceProvider,
+    CoInitializeEx, CoUninitialize, IDispatch, IServiceProvider,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken, WaitForSingleObject,
@@ -123,35 +123,47 @@ pub fn launch(file: String, args: Option<String>, verb: Verb) {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         }
-        let t = std::time::Instant::now();
-        if verb == Verb::Open && is_elevated() {
-            // Never fall back to starting it ourselves: it would get our admin rights. Explorer
-            // may just be restarting, so give it a few seconds.
-            let mut last = None;
-            for attempt in 0..6 {
-                if attempt > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                }
-                match explorer_shell_execute(&file, args.as_deref()) {
-                    Ok(()) => {
-                        log::info!("launch (de-elevated) {file} in {:?}", t.elapsed());
-                        return;
-                    }
-                    Err(e) => last = Some(e),
-                }
+        launch_now(&file, args.as_deref(), verb);
+        unsafe { CoUninitialize() };
+    });
+}
+
+/// Opening through Explorer also keeps the shell extensions that a launch pulls in (for
+/// shortcuts, Store apps…) in Explorer's process instead of ours, where they'd stay loaded.
+fn launch_now(file: &str, args: Option<&str>, verb: Verb) {
+    let t = std::time::Instant::now();
+    if verb == Verb::Open {
+        let elevated = is_elevated();
+        // Elevated, never fall back to starting it ourselves: it would get our admin rights.
+        // Explorer may just be restarting, so give it a few seconds.
+        let attempts = if elevated { 6 } else { 1 };
+        let mut last = None;
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
             }
-            let e = last.map(|e| e.message()).unwrap_or_default();
+            match explorer_shell_execute(file, args) {
+                Ok(()) => {
+                    log::info!("launch (through Explorer) {file} in {:?}", t.elapsed());
+                    return;
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        let e = last.map(|e| e.message()).unwrap_or_default();
+        if elevated {
             log::error!("launch {file} failed: Explorer didn't take it ({e})");
             crate::message_box(&format!(
                 "Couldn't start {file}.\n\nSmowauncher runs with admin rights and starts apps through Explorer so they don't get them too, but Explorer isn't responding ({e})."
             ));
             return;
         }
-        match shell_execute(&file, args.as_deref(), verb) {
-            Ok(()) => log::info!("launch {file} in {:?}", t.elapsed()),
-            Err(e) => log::error!("launch {file} failed: {e}"),
-        }
-    });
+        log::warn!("launch: Explorer didn't take {file} ({e}); starting it directly");
+    }
+    match shell_execute(file, args, verb) {
+        Ok(()) => log::info!("launch {file} in {:?}", t.elapsed()),
+        Err(e) => log::error!("launch {file} failed: {e}"),
+    }
 }
 
 /// Shows `path` in the user's file manager. With Explorer the item gets selected; with a

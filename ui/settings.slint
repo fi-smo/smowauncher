@@ -464,7 +464,7 @@ export component SettingsWindow inherits Window {
                         }
                         SettingRow {
                             title: "Renderer";
-                            description: "Software uses ~7 MB of memory. OpenGL is GPU-accelerated but GPU drivers add 50–150 MB. Takes effect after a restart.";
+                            description: "Software uses about 15 MB of memory. OpenGL is GPU-accelerated, but the GPU driver adds 100–200 MB, and on some drivers it can stop drawing. Takes effect after a restart.";
                             ComboBox { model: ["Software", "OpenGL"]; current-index <=> root.renderer-index; selected => { root.changed(); } }
                         }
                         SettingRow {

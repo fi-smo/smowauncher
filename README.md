@@ -15,7 +15,7 @@ A fast, low-memory, keyboard-first launcher for Windows 11, in the spirit of Ray
 - **Win key** opens it on a tap, or on a double tap if you'd rather keep Start on a single tap
 - **Ctrl+K action panel**: open with, show in folder (respects your default file manager), properties, copy path, run as admin…
 
-Built in Rust with [Slint](https://slint.dev/) (software renderer) and the Win32 API. Idle memory is about 7 MB, and the window shows about 5 ms after the key press.
+Built in Rust with [Slint](https://slint.dev/) (software renderer) and the Win32 API. Idle memory is about 15 MB once the launcher has been opened (7 MB before), and the window shows about 5 ms after the key press.
 
 ## Install
 

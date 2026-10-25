@@ -41,7 +41,8 @@ const WINDOWS_MIXED: usize = 3;
 const FILE_FETCH: u32 = 60;
 /// Wait for a pause in typing before asking Everything.
 const FILE_DEBOUNCE: Duration = Duration::from_millis(25);
-const REINDEX_AFTER: Duration = Duration::from_secs(5 * 60);
+/// New shortcuts are picked up by watching the Start menu; this catches the rest (Store apps).
+const REINDEX_AFTER: Duration = Duration::from_secs(30 * 60);
 const TRIM_AFTER: Duration = Duration::from_millis(1500);
 /// Second Enter within this time confirms shutdown/restart/sign out.
 const CONFIRM_WINDOW: Duration = Duration::from_secs(4);
@@ -691,6 +692,22 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
 }
 
+/// Updates the list in place. Unchanged rows stay as they are; replacing the whole list
+/// (`set_vec`) makes the UI rebuild every row, with new textures, on each keystroke.
+fn sync_model(model: &VecModel<ResultItem>, items: Vec<ResultItem>) {
+    let (old, new) = (model.row_count(), items.len());
+    for (i, item) in items.into_iter().enumerate() {
+        if i >= old {
+            model.push(item);
+        } else if model.row_data(i).as_ref() != Some(&item) {
+            model.set_row_data(i, item);
+        }
+    }
+    for i in (new..old).rev() {
+        model.remove(i);
+    }
+}
+
 /// Splits the query into the list it selects and the text to filter with.
 fn view_of(query: &str) -> (View, &str) {
     let t = query.trim_start();
@@ -1031,8 +1048,14 @@ impl App {
                 // Indices change with a new index.
                 self.alias_for = None;
                 self.settings_app = apps.iter().position(|a| a.id.to_lowercase().contains("windows.immersivecontrolpanel"));
+                // Carry loaded icons over to the new indices instead of loading them all again.
+                let loaded: HashMap<String, slint::Image> = self
+                    .icons
+                    .drain()
+                    .filter_map(|(i, icon)| Some((self.apps.get(i)?.id.clone(), icon?)))
+                    .collect();
+                self.icons = apps.iter().enumerate().filter_map(|(i, a)| Some((i, Some(loaded.get(&a.id)?.clone())))).collect();
                 self.apps = apps;
-                self.icons.clear();
                 self.ui.set_status(format!("{app_count} apps").into());
                 let q = self.ui.get_query();
                 self.update_results(&q);
@@ -1882,9 +1905,7 @@ impl App {
             None
         };
         self.rows = rows;
-        if self.model.row_count() > 0 || !items.is_empty() {
-            self.model.set_vec(items);
-        }
+        sync_model(&self.model, items);
         match kept {
             Some(i) => {
                 if i as i32 != selected {

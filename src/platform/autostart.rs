@@ -309,11 +309,52 @@ fn create_task(exe: &Path, admin: bool) -> Result<(), String> {
         let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER).map_err(|e| e.message())?;
         service.Connect(&none, &none, &none, &none).map_err(|e| e.message())?;
         let folder = service.GetFolder(&BSTR::from("\\")).map_err(|e| e.message())?;
-        folder
-            .RegisterTask(&BSTR::from(TASK_NAME), &BSTR::from(xml), TASK_CREATE_OR_UPDATE.0, &none, &none, TASK_LOGON_INTERACTIVE_TOKEN, &none)
-            .map_err(|e| format!("registering the logon task: {}", e.message()))?;
+        let registered = folder.RegisterTask(
+            &BSTR::from(TASK_NAME),
+            &BSTR::from(xml),
+            TASK_CREATE_OR_UPDATE.0,
+            &none,
+            &none,
+            TASK_LOGON_INTERACTIVE_TOKEN,
+            &none,
+        );
+        if let Err(e) = registered {
+            // A task registered with admin rights (when an elevated copy switched itself to
+            // normal mode) can't be replaced without them. Nothing to replace if it already
+            // starts this exe the same way, as it does on an update.
+            if e.code() == windows::Win32::Foundation::E_ACCESSDENIED && task_starts(&folder, exe, admin) {
+                log::info!("install: logon task already starts {}; left as it is", exe.display());
+            } else {
+                return Err(format!("registering the logon task: {}", e.message()));
+            }
+        }
     }
     Ok(())
+}
+
+/// Whether the logon task starts `exe` and nothing else, with admin rights only if `admin`.
+unsafe fn task_starts(folder: &windows::Win32::System::TaskScheduler::ITaskFolder, exe: &Path, admin: bool) -> bool {
+    use windows::Win32::System::TaskScheduler::{IExecAction, TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_TYPE};
+    use windows::core::{BSTR, Interface};
+    let check = || -> windows::core::Result<bool> {
+        let def = unsafe { folder.GetTask(&BSTR::from(TASK_NAME))?.Definition()? };
+        let mut level = TASK_RUNLEVEL_TYPE::default();
+        unsafe { def.Principal()?.RunLevel(&mut level)? };
+        let actions = unsafe { def.Actions()? };
+        let mut count = 0;
+        unsafe { actions.Count(&mut count)? };
+        if count != 1 || (level == TASK_RUNLEVEL_HIGHEST) != admin {
+            return Ok(false);
+        }
+        let action: IExecAction = unsafe { actions.get_Item(1)? }.cast()?;
+        let (mut path, mut args) = (BSTR::new(), BSTR::new());
+        unsafe {
+            action.Path(&mut path)?;
+            action.Arguments(&mut args)?;
+        }
+        Ok(args.is_empty() && path.to_string().eq_ignore_ascii_case(&exe.to_string_lossy()))
+    };
+    check().unwrap_or(false)
 }
 
 /// Starts the logon task now (admin mode: elevated, without a UAC prompt).

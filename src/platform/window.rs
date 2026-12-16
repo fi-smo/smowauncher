@@ -141,7 +141,7 @@ pub fn cloak(hwnd: HWND, cloaked: bool) {
 }
 
 /// Centers the window horizontally in the upper part of the monitor under the mouse.
-/// Returns false if the window had to change DPI (its size will settle on the next frame).
+/// Returns false if the window had to change DPI: call it again once that has settled.
 pub fn place(hwnd: HWND, logical_w: f64, logical_h: f64) -> bool {
     unsafe {
         let mut pt = POINT::default();
@@ -159,7 +159,11 @@ pub fn place(hwnd: HWND, logical_w: f64, logical_h: f64) -> bool {
         let wa: RECT = mi.rcWork;
         let x = wa.left + ((wa.right - wa.left) - w) / 2;
         let y = wa.top + ((wa.bottom - wa.top) as f64 * 0.2) as i32;
-        let flags = if same_dpi { SWP_NOSIZE | SWP_NOACTIVATE } else { SWP_NOACTIVATE };
+        // On another DPI only move it: the move triggers WM_DPICHANGED, and winit rescales the
+        // size it finds then, so a size set here too would be scaled twice (1.5 x 1.5 going from
+        // 100% to 150%). The caller places it again once the DPI has settled, and that call sets
+        // the size outright, which also repairs a size left wrong by anything else.
+        let flags = if same_dpi { SWP_NOACTIVATE } else { SWP_NOSIZE | SWP_NOACTIVATE };
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags);
         same_dpi
     }

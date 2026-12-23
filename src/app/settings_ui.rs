@@ -429,9 +429,22 @@ impl App {
     }
 
     fn settings_browse_folder(&mut self) {
-        let owner = self.settings.as_ref().and_then(|s| window::hwnd_of(s.ui.window()));
-        if let Some(folder) = shell::pick_folder(owner) {
-            self.settings_list_edit("app-folders", Some(folder), None);
+        // On its own thread: the dialog runs until it's closed, and events that arrive while
+        // `App` is borrowed (Win key, clipboard) would be lost.
+        static OPEN: AtomicBool = AtomicBool::new(false);
+        if OPEN.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let owner = self.settings.as_ref().and_then(|s| window::hwnd_of(s.ui.window())).map(|h| h.0 as isize);
+        let started = std::thread::Builder::new().name("pick-folder".into()).spawn(move || {
+            let folder = shell::pick_folder(owner.map(|h| windows::Win32::Foundation::HWND(h as *mut _)));
+            OPEN.store(false, Ordering::Release);
+            if let Some(folder) = folder {
+                on_ui(move |a| a.settings_list_edit("app-folders", Some(folder), None));
+            }
+        });
+        if started.is_err() {
+            OPEN.store(false, Ordering::Release);
         }
     }
 
@@ -746,6 +759,9 @@ impl App {
                     self.settings_message(&text);
                 }
                 self.reload_extensions();
+                // The launcher may be showing results that refer to the old list.
+                let q = self.ui.get_query();
+                self.update_results(&q);
                 if let Some(s) = &self.settings {
                     Self::fill_extensions(&s.ui, &self.extensions);
                 }

@@ -76,6 +76,27 @@ fn forget(e: &Entry) {
     }
 }
 
+/// Asks for the thumbnail of an image. Decoding a full screenshot takes tens of milliseconds,
+/// so one background thread does it; `on_thumb` (from the first call) gets the file name and
+/// `size`×`size` premultiplied pixels there.
+pub fn request_thumb(img: &ClipImage, size: u32, on_thumb: fn(String, u32, Vec<u8>)) {
+    use std::sync::mpsc::{Sender, channel};
+    static JOBS: std::sync::OnceLock<Sender<(ClipImage, u32)>> = std::sync::OnceLock::new();
+    let jobs = JOBS.get_or_init(|| {
+        let (tx, rx) = channel::<(ClipImage, u32)>();
+        let _ = std::thread::Builder::new().name("clip-thumbs".into()).spawn(move || {
+            while let Ok((img, size)) = rx.recv() {
+                let decoded = std::fs::read(image_path(&img)).ok().and_then(|png| crate::imaging::decode_png(&png));
+                if let Some(rgba) = decoded {
+                    on_thumb(img.file, size, crate::imaging::thumbnail(rgba, size));
+                }
+            }
+        });
+        tx
+    });
+    let _ = jobs.send((img.clone(), size));
+}
+
 impl History {
     pub fn load() -> Self {
         let bad = path().with_extension("json.bad");

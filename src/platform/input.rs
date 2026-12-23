@@ -144,10 +144,10 @@ const WM_EXPAND: u32 = WM_APP + 3;
 const HOTKEY_IDS: [i32; 2] = [1, 2];
 const TRAY_ID: u32 = 1;
 /// Retries adding the tray icon (Explorer may be busy or not up yet at sign-in).
-const TRAY_RETRY_TIMER: usize = 4;
-const TRAY_RETRY_MS: u32 = 2000;
+const TRAY_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 const TRAY_RETRIES: u32 = 30;
-static TRAY_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+/// The tray thread's queue; None before it starts and once the icon is being removed.
+static TRAY: std::sync::Mutex<Option<std::sync::mpsc::Sender<TrayJob>>> = std::sync::Mutex::new(None);
 static THREAD: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
 
 fn emit(ev: UiEvent) {
@@ -211,9 +211,14 @@ pub fn set_hotkeys(hotkey: &str, clipboard_hotkey: &str) {
     post(WM_APPLY_HOTKEY);
 }
 
-/// Removes the tray icon and stops the thread, waiting (up to 2 s) until the keyboard hook and
-/// the message window are gone, so a successor started right after can install its own.
+/// Removes the tray icon (waiting up to 1 s for Explorer) and stops the thread, waiting (up to
+/// 2 s) until the keyboard hook and the message window are gone, so a successor started right
+/// after can install its own.
 pub fn shutdown() {
+    let (done, removed) = std::sync::mpsc::channel();
+    if tray_send(TrayJob::Remove(Some(done))) {
+        let _ = removed.recv_timeout(std::time::Duration::from_secs(1));
+    }
     post(WM_CLOSE);
     let Some(handle) = THREAD.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -281,7 +286,7 @@ fn thread_main() {
             let _ = ChangeWindowMessageFilterEx(hwnd, msg.load(Ordering::Relaxed), MSGFLT_ALLOW, None);
         }
 
-        ensure_tray(hwnd);
+        start_tray(hwnd);
 
         watch_fullscreen();
         install_hook();
@@ -760,17 +765,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 install_hook();
                 LRESULT(0)
             }
-            WM_TIMER if wparam.0 == TRAY_RETRY_TIMER => {
-                let attempt = TRAY_ATTEMPTS.fetch_add(1, Ordering::Relaxed) + 1;
-                if tray_add(hwnd) {
-                    log::info!("tray: icon added after {attempt} retries");
-                    let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER);
-                } else if attempt >= TRAY_RETRIES {
-                    log::error!("tray: giving up on the tray icon; open Settings by typing \"settings\" in the launcher");
-                    let _ = KillTimer(Some(hwnd), TRAY_RETRY_TIMER);
-                }
-                LRESULT(0)
-            }
             // Logged so a session that ends here isn't mistaken for a crash.
             WM_QUERYENDSESSION => LRESULT(1),
             WM_ENDSESSION => {
@@ -821,7 +815,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 LRESULT(0)
             }
             WM_CLOSE => {
-                tray_remove(hwnd);
+                // Usually gone already (see `shutdown`); don't wait for Explorer here.
+                tray_send(TrayJob::Remove(None));
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
             }
@@ -847,7 +842,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             m if m != 0 && m == MSG_TASKBAR_CREATED.load(Ordering::Relaxed) => {
                 // Explorer restarted: the tray icon is gone, add it again.
-                ensure_tray(hwnd);
+                tray_send(TrayJob::Add);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -864,23 +859,78 @@ fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-/// Adds the tray icon, retrying in the background if Explorer doesn't take it yet.
-unsafe fn ensure_tray(hwnd: HWND) {
-    unsafe {
-        if !tray_add(hwnd) {
-            log::warn!("tray: NIM_ADD failed; retrying every {} s", TRAY_RETRY_MS / 1000);
-            TRAY_ATTEMPTS.store(0, Ordering::Relaxed);
-            SetTimer(Some(hwnd), TRAY_RETRY_TIMER, TRAY_RETRY_MS, None);
-        }
-    }
+enum TrayJob {
+    /// Add the icon (again: Explorer restarted), retrying if Explorer doesn't take it yet.
+    Add,
+    /// Remove it for good; the sender (if any) hears when that's done.
+    Remove(Option<std::sync::mpsc::Sender<()>>),
 }
 
-/// True once the icon is in the tray. NIM_ADD can time out yet still add the icon, so an
-/// icon that NIM_MODIFY can update counts as added.
-unsafe fn tray_add(hwnd: HWND) -> bool {
+/// Queues work for the tray thread. False if it isn't running (any more).
+fn tray_send(job: TrayJob) -> bool {
+    let mut tray = TRAY.lock().unwrap_or_else(|e| e.into_inner());
+    let last = matches!(job, TrayJob::Remove(_));
+    let sent = tray.as_ref().is_some_and(|tx| tx.send(job).is_ok());
+    if last {
+        *tray = None;
+    }
+    sent
+}
+
+/// Shell_NotifyIcon waits for Explorer, for seconds if it hangs. On the hook thread that would
+/// hold up every keystroke and make Windows drop the hook, so the icon has its own thread.
+fn start_tray(hwnd: HWND) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = tx.send(TrayJob::Add);
+    *TRAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    let hwnd = hwnd.0 as isize;
+    let _ = std::thread::Builder::new().name("tray".into()).stack_size(256 * 1024).spawn(move || {
+        let hwnd = HWND(hwnd as *mut _);
+        let icon = unsafe { tray_icon() };
+        // Failed attempts since the last Add; None = nothing to retry.
+        let mut failed: Option<u32> = None;
+        loop {
+            let job = match failed {
+                Some(_) => rx.recv_timeout(TRAY_RETRY),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match job {
+                Ok(TrayJob::Add) => {
+                    failed = None;
+                    if unsafe { !tray_add(hwnd, icon) } {
+                        log::warn!("tray: NIM_ADD failed; retrying every {} s", TRAY_RETRY.as_secs());
+                        failed = Some(0);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    let attempt = failed.unwrap_or(0) + 1;
+                    failed = Some(attempt);
+                    if unsafe { tray_add(hwnd, icon) } {
+                        log::info!("tray: icon added after {attempt} retries");
+                        failed = None;
+                    } else if attempt >= TRAY_RETRIES {
+                        log::error!("tray: giving up on the tray icon; open Settings by typing \"settings\" in the launcher");
+                        failed = None;
+                    }
+                }
+                Ok(TrayJob::Remove(done)) => {
+                    unsafe { tray_remove(hwnd) };
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
+                    return;
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    });
+}
+
+unsafe fn tray_icon() -> HICON {
     unsafe {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let icon = LoadImageW(
+        LoadImageW(
             Some(hinst.into()),
             windows::core::PCWSTR(1 as *const u16),
             IMAGE_ICON,
@@ -889,7 +939,14 @@ unsafe fn tray_add(hwnd: HWND) -> bool {
             LR_DEFAULTCOLOR,
         )
         .map(|h| HICON(h.0))
-        .unwrap_or_default();
+        .unwrap_or_default()
+    }
+}
+
+/// True once the icon is in the tray. NIM_ADD can time out yet still add the icon, so an
+/// icon that NIM_MODIFY can update counts as added.
+unsafe fn tray_add(hwnd: HWND, icon: HICON) -> bool {
+    unsafe {
         let mut nid = tray_data(hwnd);
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;

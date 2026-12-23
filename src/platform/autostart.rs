@@ -419,7 +419,7 @@ fn powershell_after_exit(pids: &[u32], then: &str) -> std::io::Result<()> {
 }
 
 fn ps_quote(p: &Path) -> String {
-    format!("'{}'", p.display().to_string().replace('\'', "''"))
+    shell::ps_literal(&p.display().to_string())
 }
 
 /// Deletes the Program Files folder once these processes have exited (they may run from

@@ -994,7 +994,7 @@ impl App {
         // Per-extension icons are few and reused constantly; per-file ones are not.
         self.file_icons.retain(|k, _| !k.starts_with("file:") && !k.starts_with("drive:"));
         self.emoji_icons.clear();
-        self.clip_thumbs.clear();
+        self.prune_clip_thumbs();
         self.windows.clear();
         if (self.pending_update.is_some() || self.move_install) && self.settings.is_none() {
             self.apply_update_if_idle();
@@ -1161,7 +1161,7 @@ impl App {
         self.rebuild_rows(true);
         let refresh = self.extensions[i].manifest.refresh;
         if refresh > 0.0 && self.visible {
-            self.ext_refresh.start(TimerMode::SingleShot, Duration::from_secs_f32(refresh.max(0.5)), move || {
+            self.ext_refresh.start(TimerMode::SingleShot, extensions::seconds(refresh, 0.5, 86_400.0), move || {
                 with_app(|a| {
                     if a.view == View::Extension(i) && !a.ext_running {
                         let q = a.ui.get_query();
@@ -1438,16 +1438,31 @@ impl App {
         }
     }
 
-    /// Thumbnail of a clipboard image (decoded once, until the next trim).
+    /// Thumbnail of a clipboard image. None (the row shows a glyph) until the background
+    /// thread has decoded it; then it's kept while the image is in the history.
     fn clip_thumb(&mut self, img: &clip::ClipImage) -> Option<slint::Image> {
-        let size = self.icon_size;
-        self.clip_thumbs
-            .entry(img.file.clone())
-            .or_insert_with(|| {
-                let png = std::fs::read(clip::image_path(img)).ok()?;
-                crate::imaging::decode_png(&png).map(|rgba| crate::imaging::thumbnail(&rgba, size))
-            })
-            .clone()
+        if let Some(thumb) = self.clip_thumbs.get(&img.file) {
+            return thumb.clone();
+        }
+        self.clip_thumbs.insert(img.file.clone(), None);
+        clip::request_thumb(img, self.icon_size, |file, size, px| on_ui(move |a| a.on_clip_thumb(file, size, &px)));
+        None
+    }
+
+    fn on_clip_thumb(&mut self, file: String, size: u32, px: &[u8]) {
+        let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(px, size, size);
+        self.clip_thumbs.insert(file, Some(slint::Image::from_rgba8_premultiplied(buf)));
+        if self.view == View::Clipboard {
+            self.refresh_rows_soon();
+        }
+    }
+
+    /// Drops thumbnails of images that left the history, and the missing ones so they're
+    /// tried again. The rest are small (a few KB each) and slow to make: keep them.
+    fn prune_clip_thumbs(&mut self) {
+        let files: std::collections::HashSet<&str> =
+            self.clip.entries.iter().filter_map(|e| e.image.as_ref()).map(|i| i.file.as_str()).collect();
+        self.clip_thumbs.retain(|file, thumb| thumb.is_some() && files.contains(file.as_str()));
     }
 
     // ---------------------------------------------------------------- searching
@@ -1776,7 +1791,11 @@ impl App {
     fn on_file_icon(&mut self, icon: files::icons::Icon) {
         let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&icon.rgba, icon.width, icon.height);
         self.file_icons.insert(icon.key, Some(slint::Image::from_rgba8_premultiplied(buf)));
-        // Icons arrive in bursts; redraw once per frame at most.
+        self.refresh_rows_soon();
+    }
+
+    /// Icons arrive in bursts; redraw once per frame at most.
+    fn refresh_rows_soon(&mut self) {
         if !self.refresh_timer.running() {
             self.refresh_timer.start(TimerMode::SingleShot, Duration::from_millis(16), || {
                 with_app(|a| a.rebuild_rows(true));
@@ -2565,7 +2584,7 @@ impl App {
                     self.clip.clear();
                 }
                 self.clip.save();
-                self.clip_thumbs.clear();
+                self.prune_clip_thumbs();
                 let q = self.ui.get_query();
                 self.update_results(&q);
                 false

@@ -149,12 +149,12 @@ pub fn to_dib(img: &Rgba) -> Vec<u8> {
     out
 }
 
-/// A premultiplied thumbnail fitting in `size`×`size` (aspect kept, centered).
-pub fn thumbnail(img: &Rgba, size: u32) -> slint::Image {
+/// `size`×`size` premultiplied pixels with the image fitted in (aspect kept, centered).
+pub fn thumbnail(img: Rgba, size: u32) -> Vec<u8> {
     let scale = (size as f64 / img.width.max(img.height) as f64).min(1.0);
     let tw = ((img.width as f64 * scale).round() as u32).max(1);
     let th = ((img.height as f64 * scale).round() as u32).max(1);
-    let mut px = img.px.clone();
+    let mut px = img.px;
     crate::apps::icons::premultiply(&mut px);
     let small = crate::apps::icons::resample(&px, img.width as usize, img.height as usize, tw as usize, th as usize);
     // Center in a square so rows stay aligned.
@@ -165,8 +165,7 @@ pub fn thumbnail(img: &Rgba, size: u32) -> slint::Image {
         let src = (y * tw * 4) as usize;
         square[dst..dst + (tw * 4) as usize].copy_from_slice(&small[src..src + (tw * 4) as usize]);
     }
-    let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&square, size, size);
-    slint::Image::from_rgba8_premultiplied(buf)
+    square
 }
 
 #[cfg(test)]
@@ -184,6 +183,15 @@ mod tests {
         let back = from_dib(&dib).unwrap();
         assert_eq!((back.width, back.height), (3, 2));
         assert_eq!(back.px, img.px);
+    }
+
+    #[test]
+    fn thumbnails_are_centered_squares() {
+        let t = thumbnail(Rgba { width: 40, height: 20, px: [200, 100, 0, 255].repeat(800) }, 10);
+        assert_eq!(t.len(), 400);
+        let at = |x: usize, y: usize| &t[(y * 10 + x) * 4..(y * 10 + x) * 4 + 4];
+        assert_eq!(at(5, 0), [0, 0, 0, 0]);
+        assert_eq!(at(5, 5), [200, 100, 0, 255]);
     }
 
     #[test]

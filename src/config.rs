@@ -429,21 +429,37 @@ fn default_sections() -> Vec<(&'static str, &'static str)> {
 /// Settings added in newer versions show up (documented) in an existing config file.
 fn append_missing_sections(path: &PathBuf) {
     let Ok(text) = std::fs::read_to_string(path) else { return };
-    let missing: Vec<&str> = default_sections()
-        .into_iter()
-        .filter(|(name, _)| !text.lines().any(|l| l.trim() == format!("[{name}]")))
-        .map(|(_, block)| block)
-        .collect();
-    if missing.is_empty() {
-        return;
+    let Some(new_text) = with_missing_sections(&text) else { return };
+    // The indexer process loads the config too: a file name per process, and a rename so
+    // nobody reads a half-written file.
+    let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, new_text).and_then(|_| std::fs::rename(&tmp, path)) {
+        log::warn!("config: could not add the new sections: {e}");
+        let _ = std::fs::remove_file(&tmp);
     }
-    let mut new_text = text.trim_end().to_owned();
-    for block in missing {
-        new_text.push_str("\n\n");
-        new_text.push_str(block);
+}
+
+/// `text` plus the default sections it lacks. None if there's nothing to add or the file
+/// doesn't load (then it's left for the user to fix). Looks at the parsed keys: a section can
+/// also be written as `[general] # note`, `[shortcuts.aliases]` or `[[snippets.items]]`, and
+/// adding it a second time would break the file.
+fn with_missing_sections(text: &str) -> Option<String> {
+    toml::from_str::<Config>(text).ok()?;
+    let doc: toml_edit::DocumentMut = text.parse().ok()?;
+    let mut out = text.trim_end().to_owned();
+    let before = out.len();
+    for (name, block) in default_sections() {
+        if !doc.contains_key(name) {
+            out.push_str("\n\n");
+            out.push_str(block);
+        }
     }
-    new_text.push('\n');
-    let _ = std::fs::write(path, new_text);
+    if out.len() == before {
+        return None;
+    }
+    out.push('\n');
+    toml::from_str::<Config>(&out).ok()?;
+    Some(out)
 }
 
 fn read(path: &PathBuf) -> Result<Config, String> {
@@ -605,6 +621,28 @@ win_key = false").unwrap();
             assert!(toml::from_str::<Config>(block).is_ok(), "{name}");
             assert!(block.starts_with(&format!("[{name}]")));
         }
+    }
+
+    #[test]
+    fn missing_sections_are_added_once() {
+        assert_eq!(with_missing_sections(DEFAULT_CONFIG), None);
+        // Sections written in other ways count as present.
+        let commented = DEFAULT_CONFIG.replacen("[general]", "[general] # mine", 1);
+        assert_eq!(with_missing_sections(&commented), None);
+        for text in [
+            "[general]\nwin_key = false\n",
+            "[shortcuts.aliases]\nff = \"Firefox\"\n",
+            "[[snippets.items]]\nkeyword = \";a\"\nname = \"A\"\ntext = \"b\"\n",
+            "[ general ]\nwin_key = false\n",
+            "",
+        ] {
+            let before: Config = toml::from_str(text).unwrap();
+            let full = with_missing_sections(text).unwrap();
+            assert_eq!(toml::from_str::<Config>(&full).unwrap(), before, "{full}");
+            assert_eq!(with_missing_sections(&full), None);
+        }
+        // A broken file is left alone.
+        assert_eq!(with_missing_sections("[general\n"), None);
     }
 
     #[test]

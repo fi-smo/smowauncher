@@ -226,7 +226,8 @@ impl FolderHandler {
             let end = rest.find('"')?;
             (&rest[..end], rest[end + 1..].trim())
         } else {
-            let lower = c.to_lowercase();
+            // ASCII only: to_lowercase can change the length, and `end` indexes `c`.
+            let lower = c.to_ascii_lowercase();
             let end = lower.find(".exe").map(|i| i + 4).unwrap_or(c.find(' ').unwrap_or(c.len()));
             (&c[..end], c[end..].trim())
         };
@@ -300,20 +301,38 @@ fn shell_execute(file: &str, args: Option<&str>, verb: Verb) -> windows::core::R
 
 /// Opens a terminal in `dir` (Windows Terminal if installed, else PowerShell).
 pub fn open_terminal(dir: &str) {
-    // A trailing backslash would escape the closing quote ("D:\" → D:").
-    let dir = if dir.ends_with('\\') { format!("{dir}.") } else { dir.to_owned() };
     let wt = std::env::var_os("LOCALAPPDATA")
         .map(|l| std::path::PathBuf::from(l).join(r"Microsoft\WindowsApps\wt.exe"))
         .is_some_and(|p| p.exists());
+    let exe = if wt { "wt.exe" } else { "powershell.exe" };
+    launch(exe.into(), Some(terminal_args(dir, wt)), Verb::Open);
+}
+
+/// Folder names are untrusted (archives, shares): they must not be read as commands.
+fn terminal_args(dir: &str, wt: bool) -> String {
+    // A trailing backslash would escape the closing quote ("D:\" → D:").
+    let dir = if dir.ends_with('\\') { format!("{dir}.") } else { dir.to_owned() };
     if wt {
-        launch("wt.exe".into(), Some(format!("-d \"{dir}\"")), Verb::Open);
+        // Windows Terminal splits its command line at ";", even inside quotes, unless escaped.
+        format!("-d \"{}\"", dir.replace(';', "\\;"))
     } else {
-        launch(
-            "powershell.exe".into(),
-            Some(format!("-NoExit -Command Set-Location -LiteralPath '{}'", dir.replace('\'', "''"))),
-            Verb::Open,
-        );
+        format!("-NoExit -Command \"Set-Location -LiteralPath {}\"", ps_literal(&dir))
     }
+}
+
+/// `s` as a single-quoted PowerShell string. PowerShell also ends such a string at the
+/// typographic quotes, so those are doubled too.
+pub fn ps_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
 }
 
 /// Runs a shell verb ("properties", "openas", ...) on a file inside Explorer's process, so
@@ -466,6 +485,34 @@ mod tests {
         let ex = FolderHandler::parse(r"C:\WINDOWS\Explorer.exe").unwrap();
         assert!(ex.is_explorer());
         assert_eq!(ex.args_for(r"E:\x"), r#""E:\x""#);
+    }
+
+    #[test]
+    fn folder_handler_with_long_lowercase() {
+        // "İ" grows when lowercased, which used to shift the split point.
+        let h = FolderHandler::parse(r"C:\İİ\app.exe é").unwrap();
+        assert_eq!((h.exe.as_str(), h.args.as_str()), (r"C:\İİ\app.exe", "é"));
+    }
+
+    #[test]
+    fn terminal_arguments() {
+        assert_eq!(terminal_args(r"D:\", true), r#"-d "D:\.""#);
+        assert_eq!(terminal_args(r"C:\a;calc", true), r#"-d "C:\a\;calc""#);
+        assert_eq!(terminal_args(r"C:\it's", false), r#"-NoExit -Command "Set-Location -LiteralPath 'C:\it''s'""#);
+    }
+
+    /// PowerShell itself must read the literal back unchanged.
+    #[test]
+    fn powershell_literals() {
+        let name = "a  b'; Write-Output x; ' \u{2018}\u{2019}\u{201A}\u{201B} $env:TEMP;`n";
+        let script = format!("$s = {}; ($s.ToCharArray() | ForEach-Object {{ [int]$_ }}) -join ' '", ps_literal(name));
+        let out = std::process::Command::new(crate::paths::system_exe(r"WindowsPowerShell\v1.0\powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .env_remove("PSModulePath")
+            .output()
+            .unwrap();
+        let codes: Vec<String> = name.encode_utf16().map(|c| c.to_string()).collect();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), codes.join(" "));
     }
 
     /// Run with `cargo test -- --ignored` to see what this machine has registered.

@@ -150,7 +150,7 @@ pub fn run(ext: &Extension, query: &str, action: Option<&str>) -> Result<Output,
     }
     let local = ext.dir.join(&m.command);
     let program = if local.exists() { local.to_string_lossy().into_owned() } else { m.command.clone() };
-    let timeout = Duration::from_secs_f32(m.timeout.clamp(1.0, 120.0));
+    let timeout = seconds(m.timeout, 1.0, 120.0);
     let out = crate::platform::process::run(&program, &m.args, &ext.dir, &env, timeout)?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let json = stdout.trim().trim_start_matches('\u{feff}');
@@ -159,6 +159,12 @@ pub fn run(ext: &Extension, query: &str, action: Option<&str>) -> Result<Output,
         return Err(if err.is_empty() { format!("no output (exit code {:?})", out.code) } else { first_lines(&err) });
     }
     serde_json::from_str(json).map_err(|e| format!("invalid output: {e}"))
+}
+
+/// `v` seconds within `min..=max`. Manifests can hold any float: TOML has `nan` and `inf`,
+/// which `Duration::from_secs_f32` panics on.
+pub fn seconds(v: f32, min: f32, max: f32) -> Duration {
+    Duration::from_secs_f32(if v.is_nan() { min } else { v.clamp(min, max) })
 }
 
 /// Where an extension may keep its own files (not in its folder, which updates replace).
@@ -230,6 +236,15 @@ pub fn install_examples() -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn odd_durations_are_clamped() {
+        let m: Manifest = toml::from_str("timeout = nan\nrefresh = inf").unwrap();
+        assert_eq!(seconds(m.timeout, 1.0, 120.0), Duration::from_secs(1));
+        assert_eq!(seconds(m.refresh, 0.5, 86_400.0), Duration::from_secs(86_400));
+        assert_eq!(seconds(-5.0, 1.0, 120.0), Duration::from_secs(1));
+        assert_eq!(seconds(10.0, 1.0, 120.0), Duration::from_secs(10));
+    }
 
     fn ext(kw: &str) -> Extension {
         Extension { id: kw.into(), dir: PathBuf::new(), manifest: Manifest { keyword: kw.into(), ..Manifest::default() } }
